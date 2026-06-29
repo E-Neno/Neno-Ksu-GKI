@@ -1,7 +1,7 @@
 # Neno K80 Pro GKI 内核构建项目
 
 ## 文档
-完整文档见 → [D:\Neno-phone-root-doc](../Neno-phone-root-doc/)
+📖 [从零开始的K80Pro内核折腾之旅](docs/从零开始的K80Pro内核折腾之旅.md) — 写给两周前啥也不会的自己
 
 ## 设备
 | 项 | 值 |
@@ -16,28 +16,28 @@
 
 ```
 D:\Neno-Ksu-GKI\
-├── src/                    # 内核源码（WSL 内，此目录为符号链接或说明）
+├── README.md
+├── docs/
+│   └── 从零开始的K80Pro内核折腾之旅.md
+├── src/
+│   └── GKI_KernelSU_SUSFS/    # GitHub fork（不追踪，单独 git）
 ├── build/
-│   ├── boot-images/        # 编译产物 boot.img
-│   └── logs/               # 编译日志
-├── patches/                # SUSFS / SukiSU 补丁
-├── docs/                   # 补充文档（主体在 D:\Neno-phone-root-doc\）
-├── tools/                  # adb/fastboot/9008 驱动
-├── rom/                    # ROM 包
-├── backup/                 # 原版 boot / 引导文件
-└── README.md
+│   ├── boot-images/           # 编译产物（不追踪大文件）
+│   └── logs/
+├── patches/
+├── tools/                     # adb/fastboot（不追踪）
+├── rom/                       # ROM 包（不追踪）
+└── backup/
 ```
 
-## 构建方式
+## 构建
 
-### GitHub Actions（云端编译，不吃本地内存）
-- Fork: https://github.com/E-Neno/GKI_KernelSU_SUSFS
-- 补丁源: https://github.com/ShirkNeko/susfs4ksu (gki-android15-6.6)
-- 触发: Actions → Kernel Build → Run workflow → android15/6.6/77
+### GitHub Actions（推荐）
+Fork: https://github.com/E-Neno/GKI_KernelSU_SUSFS
+Actions → Kernel Build → Run → android15/6.6/77
 
-### 本地 WSL（有缓存时 ~6 分钟）
+### 本地 WSL
 ```bash
-wsl -d Ubuntu-D
 cd ~/code/miro-sukisu/android15-6.6-2025-03-workspace
 python3 build/kernel/kleaf/bazel.py . run --config=local //common:kernel_aarch64_dist -- --dist_dir=dist
 ```
@@ -49,10 +49,9 @@ fastboot flash boot build/boot-images/xxx.img
 fastboot reboot
 ```
 
-## 关键链接
+## 链接
 | 项目 | 地址 |
 |------|------|
-| 完整文档 | D:\Neno-phone-root-doc\ |
 | GitHub fork | https://github.com/E-Neno/GKI_KernelSU_SUSFS |
 | SUSFS 补丁 | https://github.com/ShirkNeko/susfs4ksu |
 | SukiSU | https://github.com/ShirkNeko/SukiSU-Ultra |
