@@ -1,0 +1,27 @@
+# Large binary files - don't track
+build/boot-images/*.img
+build/boot-images/*.zip
+tools/platform-tools/
+tools/*.zip
+tools/*.exe
+rom/
+backup/
+src/GKI_KernelSU_SUSFS/
+
+# Build artifacts
+*.ko
+*.o
+*.a
+out/
+dist/
+__pycache__/
+*.pyc
+
+# OS
+desktop.ini
+Thumbs.db
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
