@@ -1,0 +1,201 @@
+diff --git a/common/drivers/mem_rw/mem_rw.c b/common/drivers/mem_rw/mem_rw.c
+index 529535f..95c61f0 100644
+--- a/common/drivers/mem_rw/mem_rw.c
++++ b/common/drivers/mem_rw/mem_rw.c
+@@ -6,6 +6,7 @@
+ #include <linux/module.h>
+ #include <linux/kernel.h>
+ #include <linux/init.h>
++#include <linux/err.h>
+ #include <linux/fs.h>
+ #include <linux/miscdevice.h>
+ #include <linux/mm.h>
+@@ -20,10 +21,38 @@
+ #define CHUNK_SIZE  (64 * 1024)
+ #define MAX_SIZE    (16 * 1024 * 1024)
+ 
+-static int do_remote_rw(struct mem_rw_req *req, bool write)
++static struct mm_struct *find_process_mm(pid_t pid)
+ {
+ 	struct task_struct *task;
+ 	struct mm_struct *mm;
++
++	task = find_get_task_by_vpid(pid);
++	if (!task)
++		return ERR_PTR(-ESRCH);
++
++	mm = get_task_mm(task);
++	put_task_struct(task);
++	if (!mm)
++		return ERR_PTR(-EINVAL);
++
++	return mm;
++}
++
++static int read_process_memory(struct mm_struct *mm, unsigned long addr,
++			       void *buf, size_t size)
++{
++	int nr;
++
++	if (!size)
++		return 0;
++
++	nr = access_remote_vm(mm, addr, buf, size, 0);
++	return nr > 0 ? nr : -EIO;
++}
++
++static int do_remote_rw(struct mem_rw_req *req, bool write)
++{
++	struct mm_struct *mm;
+ 	char *kbuf;
+ 	char __user *user_buf;
+ 	unsigned long remote_addr;
+@@ -43,14 +72,9 @@ static int do_remote_rw(struct mem_rw_req *req, bool write)
+ 	    check_add_overflow(req->buf, req->size, &end_buf))
+ 		return -EOVERFLOW;
+ 
+-	task = find_get_task_by_vpid(req->pid);
+-	if (!task)
+-		return -ESRCH;
+-
+-	mm = get_task_mm(task);
+-	put_task_struct(task);
+-	if (!mm)
+-		return -EINVAL;
++	mm = find_process_mm(req->pid);
++	if (IS_ERR(mm))
++		return PTR_ERR(mm);
+ 
+ 	buf_size = min_t(size_t, (size_t)req->size, CHUNK_SIZE);
+ 	kbuf = kvmalloc(buf_size, GFP_KERNEL);
+@@ -75,7 +99,7 @@ static int do_remote_rw(struct mem_rw_req *req, bool write)
+ 			nr = access_remote_vm(mm, remote_addr, kbuf, chunk,
+ 					      FOLL_WRITE);
+ 		} else {
+-			nr = access_remote_vm(mm, remote_addr, kbuf, chunk, 0);
++			nr = read_process_memory(mm, remote_addr, kbuf, chunk);
+ 			if (nr > 0 && copy_to_user(user_buf, kbuf, nr)) {
+ 				ret = -EFAULT;
+ 				break;
+@@ -104,21 +128,83 @@ static int do_remote_rw(struct mem_rw_req *req, bool write)
+ 	return (int)(req->size - remaining);
+ }
+ 
++static long do_batch_read(void __user *argp)
++{
++	struct batch_read_req *req;
++	struct mm_struct *mm;
++	long ret = 0;
++	u32 i;
++
++	req = kvzalloc(sizeof(*req), GFP_KERNEL);
++	if (!req)
++		return -ENOMEM;
++
++	if (copy_from_user(req, argp, offsetof(struct batch_read_req, data))) {
++		ret = -EFAULT;
++		goto out_free;
++	}
++	if (req->pid <= 0 || req->count > MEM_RW_BATCH_MAX) {
++		ret = -EINVAL;
++		goto out_free;
++	}
++
++	mm = find_process_mm(req->pid);
++	if (IS_ERR(mm)) {
++		ret = PTR_ERR(mm);
++		goto out_free;
++	}
++
++	for (i = 0; i < req->count; i++) {
++		u64 end_addr;
++		u32 size = req->sizes[i];
++		void *data = &req->data[i * MEM_RW_BATCH_DATA_SIZE];
++
++		if (size > MEM_RW_BATCH_DATA_SIZE) {
++			req->status[i] = -EMSGSIZE;
++			continue;
++		}
++		if (!size) {
++			req->status[i] = 0;
++			continue;
++		}
++		if (check_add_overflow(req->addrs[i], (u64)size, &end_addr)) {
++			req->status[i] = -EOVERFLOW;
++			continue;
++		}
++
++		req->status[i] = read_process_memory(mm,
++						     (unsigned long)req->addrs[i],
++						     data, size);
++	}
++
++	mmput(mm);
++	if (copy_to_user(argp, req, sizeof(*req)))
++		ret = -EFAULT;
++
++out_free:
++	kvfree(req);
++	return ret;
++}
++
+ static long mem_rw_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ {
+ 	struct mem_rw_req req;
++	void __user *argp = (void __user *)arg;
+ 
+ 	if (!capable(CAP_SYS_PTRACE))
+ 		return -EPERM;
+ 
+-	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+-		return -EFAULT;
+-
+ 	switch (cmd) {
+ 	case MEM_RW_READ:
++		if (copy_from_user(&req, argp, sizeof(req)))
++			return -EFAULT;
+ 		return do_remote_rw(&req, 0);
+ 	case MEM_RW_WRITE:
++		if (copy_from_user(&req, argp, sizeof(req)))
++			return -EFAULT;
+ 		return do_remote_rw(&req, 1);
++	case IOCTL_BATCH_READ:
++		return do_batch_read(argp);
+ 	default:
+ 		return -ENOTTY;
+ 	}
+@@ -163,4 +249,4 @@ module_exit(mem_rw_exit);
+ MODULE_LICENSE("GPL");
+ MODULE_AUTHOR("demo");
+ MODULE_DESCRIPTION("Read/write remote process memory");
+-MODULE_VERSION("0.5");
++MODULE_VERSION("0.6");
+diff --git a/common/drivers/mem_rw/mem_rw_ioctl.h b/common/drivers/mem_rw/mem_rw_ioctl.h
+index 3a158e1..7ef6496 100644
+--- a/common/drivers/mem_rw/mem_rw_ioctl.h
++++ b/common/drivers/mem_rw/mem_rw_ioctl.h
+@@ -11,9 +11,23 @@ struct mem_rw_req {
+ 	__u64   buf;      /* user-space buffer in caller (__user *) */
+ };
+ 
++#define MEM_RW_BATCH_MAX        128
++#define MEM_RW_BATCH_DATA_SIZE  256
++
++struct batch_read_req {
++	__s32 pid;
++	__u32 count;
++	__u64 addrs[MEM_RW_BATCH_MAX];
++	__u32 sizes[MEM_RW_BATCH_MAX];
++	__u8 data[MEM_RW_BATCH_MAX * MEM_RW_BATCH_DATA_SIZE];
++	__s32 status[MEM_RW_BATCH_MAX];
++};
++
+ #define MEM_RW_MAGIC   'M'
+ #define MEM_RW_READ    _IOWR(MEM_RW_MAGIC, 1, struct mem_rw_req)
+ #define MEM_RW_WRITE   _IOWR(MEM_RW_MAGIC, 2, struct mem_rw_req)
++/* batch_read_req is larger than the ioctl size field can represent. */
++#define IOCTL_BATCH_READ _IO(MEM_RW_MAGIC, 3)
+ 
+ #define MEM_RW_DEV_NAME  "mem_rw"
+ 
+

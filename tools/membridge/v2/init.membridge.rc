@@ -1,0 +1,13 @@
+on post-fs-data
+    mkdir /data/vendor/membridge 0700 root root
+    restorecon_recursive /data/vendor/membridge
+
+# Deliberately disabled. Provision the token and a session-gate kernel first.
+service vendor.membridge_worker /vendor/bin/membridge_worker
+    class late_start
+    user root
+    group root
+    capabilities KILL SETGID SETUID SETPCAP SYS_PTRACE
+    socket membridge_v2 stream 0600 vendor_membridge_proxy vendor_membridge_proxy u:object_r:vendor_membridge_socket:s0
+    disabled
+    oneshot

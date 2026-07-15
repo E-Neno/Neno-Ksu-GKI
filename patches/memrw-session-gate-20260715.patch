@@ -1,0 +1,454 @@
+diff --git a/drivers/mem_rw/mem_rw.c b/drivers/mem_rw/mem_rw.c
+index 95c61f0..23c7731 100644
+--- a/drivers/mem_rw/mem_rw.c
++++ b/drivers/mem_rw/mem_rw.c
+@@ -6,21 +6,242 @@
+ #include <linux/module.h>
+ #include <linux/kernel.h>
+ #include <linux/init.h>
++#include <linux/atomic.h>
++#include <linux/capability.h>
+ #include <linux/err.h>
+ #include <linux/fs.h>
++#include <linux/ktime.h>
+ #include <linux/miscdevice.h>
+ #include <linux/mm.h>
++#include <linux/mutex.h>
+ #include <linux/overflow.h>
+ #include <linux/sched.h>
+ #include <linux/sched/mm.h>
+ #include <linux/uaccess.h>
+ #include <linux/slab.h>
++#include <linux/timekeeping.h>
+ 
+ #include "mem_rw_ioctl.h"
+ 
+ #define CHUNK_SIZE  (64 * 1024)
+ #define MAX_SIZE    (16 * 1024 * 1024)
+ 
++struct mem_rw_file_ctx {
++	/* Protects all session state below. */
++	struct mutex lock;
++	u64 session_id;
++	u64 expires_at_boottime_ns;
++	bool active;
++	bool expired;
++};
++
++static atomic_t mem_rw_opened = ATOMIC_INIT(0);
++static atomic64_t mem_rw_next_session_id = ATOMIC64_INIT(0);
++
++/*
++ * The lease narrows accidental exposure; it is not an authentication boundary.
++ * A task with CAP_SYS_PTRACE can open the device and begin a new session.
++ */
++
++static void mem_rw_session_clear_locked(struct mem_rw_file_ctx *ctx,
++					bool expired)
++{
++	ctx->session_id = 0;
++	ctx->expires_at_boottime_ns = 0;
++	ctx->active = false;
++	ctx->expired = expired;
++}
++
++static void mem_rw_session_expire_locked(struct mem_rw_file_ctx *ctx, u64 now)
++{
++	if (ctx->active && now >= ctx->expires_at_boottime_ns)
++		mem_rw_session_clear_locked(ctx, true);
++}
++
++static int mem_rw_session_check(struct mem_rw_file_ctx *ctx)
++{
++	int ret;
++
++	if (!ctx)
++		return -EACCES;
++
++	mutex_lock(&ctx->lock);
++	mem_rw_session_expire_locked(ctx, ktime_get_boottime_ns());
++	if (ctx->active)
++		ret = 0;
++	else if (ctx->expired)
++		ret = -EKEYEXPIRED;
++	else
++		ret = -EACCES;
++	mutex_unlock(&ctx->lock);
++
++	return ret;
++}
++
++static int mem_rw_session_req_from_user(struct mem_rw_session_req *req,
++					void __user *argp)
++{
++	if (copy_from_user(req, argp, sizeof(*req)))
++		return -EFAULT;
++	if (req->version != MEM_RW_SESSION_ABI_VERSION)
++		return -EPROTONOSUPPORT;
++	if (req->flags || req->reserved[0] || req->reserved[1])
++		return -EINVAL;
++
++	return 0;
++}
++
++static int mem_rw_session_normalize_lease(u32 *lease_ms)
++{
++	if (!*lease_ms)
++		*lease_ms = MEM_RW_SESSION_DEFAULT_LEASE_MS;
++	if (*lease_ms < MEM_RW_SESSION_MIN_LEASE_MS ||
++	    *lease_ms > MEM_RW_SESSION_MAX_LEASE_MS)
++		return -ERANGE;
++
++	return 0;
++}
++
++static u64 mem_rw_session_new_id(void)
++{
++	u64 id;
++
++	id = (u64)atomic64_inc_return(&mem_rw_next_session_id);
++	if (!id)
++		id = (u64)atomic64_inc_return(&mem_rw_next_session_id);
++
++	return id;
++}
++
++static long mem_rw_begin_session(struct mem_rw_file_ctx *ctx,
++				 void __user *argp)
++{
++	struct mem_rw_session_req req;
++	u64 now;
++	int ret;
++
++	if (!ctx)
++		return -EACCES;
++
++	ret = mem_rw_session_req_from_user(&req, argp);
++	if (ret)
++		return ret;
++	if (req.session_id)
++		return -EINVAL;
++	ret = mem_rw_session_normalize_lease(&req.lease_ms);
++	if (ret)
++		return ret;
++
++	mutex_lock(&ctx->lock);
++	now = ktime_get_boottime_ns();
++	mem_rw_session_expire_locked(ctx, now);
++	if (ctx->active) {
++		ret = -EALREADY;
++		goto out_unlock;
++	}
++
++	ctx->session_id = mem_rw_session_new_id();
++	ctx->expires_at_boottime_ns =
++		now + (u64)req.lease_ms * NSEC_PER_MSEC;
++	ctx->active = true;
++	ctx->expired = false;
++	req.session_id = ctx->session_id;
++	req.expires_at_boottime_ns = ctx->expires_at_boottime_ns;
++
++	if (copy_to_user(argp, &req, sizeof(req))) {
++		mem_rw_session_clear_locked(ctx, false);
++		ret = -EFAULT;
++	} else {
++		ret = 0;
++	}
++
++out_unlock:
++	mutex_unlock(&ctx->lock);
++	return ret;
++}
++
++static long mem_rw_renew_session(struct mem_rw_file_ctx *ctx,
++				 void __user *argp)
++{
++	struct mem_rw_session_req req;
++	u64 old_expires_at;
++	u64 now;
++	int ret;
++
++	if (!ctx)
++		return -EACCES;
++
++	ret = mem_rw_session_req_from_user(&req, argp);
++	if (ret)
++		return ret;
++	if (!req.session_id)
++		return -EINVAL;
++	ret = mem_rw_session_normalize_lease(&req.lease_ms);
++	if (ret)
++		return ret;
++
++	mutex_lock(&ctx->lock);
++	now = ktime_get_boottime_ns();
++	mem_rw_session_expire_locked(ctx, now);
++	if (!ctx->active) {
++		ret = ctx->expired ? -EKEYEXPIRED : -EACCES;
++		goto out_unlock;
++	}
++	if (req.session_id != ctx->session_id) {
++		ret = -ESTALE;
++		goto out_unlock;
++	}
++
++	old_expires_at = ctx->expires_at_boottime_ns;
++	ctx->expires_at_boottime_ns =
++		now + (u64)req.lease_ms * NSEC_PER_MSEC;
++	req.expires_at_boottime_ns = ctx->expires_at_boottime_ns;
++	if (copy_to_user(argp, &req, sizeof(req))) {
++		ctx->expires_at_boottime_ns = old_expires_at;
++		ret = -EFAULT;
++	} else {
++		ret = 0;
++	}
++
++out_unlock:
++	mutex_unlock(&ctx->lock);
++	return ret;
++}
++
++static long mem_rw_revoke_session(struct mem_rw_file_ctx *ctx,
++				  void __user *argp)
++{
++	struct mem_rw_session_req req;
++	int ret;
++
++	if (!ctx)
++		return -EACCES;
++
++	ret = mem_rw_session_req_from_user(&req, argp);
++	if (ret)
++		return ret;
++	if (!req.session_id || req.lease_ms)
++		return -EINVAL;
++
++	mutex_lock(&ctx->lock);
++	mem_rw_session_expire_locked(ctx, ktime_get_boottime_ns());
++	if (!ctx->active) {
++		ret = ctx->expired ? -EKEYEXPIRED : -EACCES;
++		goto out_unlock;
++	}
++	if (req.session_id != ctx->session_id) {
++		ret = -ESTALE;
++		goto out_unlock;
++	}
++
++	mem_rw_session_clear_locked(ctx, false);
++	ret = 0;
++
++out_unlock:
++	mutex_unlock(&ctx->lock);
++	return ret;
++}
++
+ static struct mm_struct *find_process_mm(pid_t pid)
+ {
+ 	struct task_struct *task;
+@@ -50,7 +271,8 @@ static int read_process_memory(struct mm_struct *mm, unsigned long addr,
+ 	return nr > 0 ? nr : -EIO;
+ }
+ 
+-static int do_remote_rw(struct mem_rw_req *req, bool write)
++static int do_remote_rw(struct mem_rw_file_ctx *ctx, struct mem_rw_req *req,
++			bool write)
+ {
+ 	struct mm_struct *mm;
+ 	char *kbuf;
+@@ -96,9 +318,15 @@ static int do_remote_rw(struct mem_rw_req *req, bool write)
+ 				ret = -EFAULT;
+ 				break;
+ 			}
++			ret = mem_rw_session_check(ctx);
++			if (ret)
++				break;
+ 			nr = access_remote_vm(mm, remote_addr, kbuf, chunk,
+ 					      FOLL_WRITE);
+ 		} else {
++			ret = mem_rw_session_check(ctx);
++			if (ret)
++				break;
+ 			nr = read_process_memory(mm, remote_addr, kbuf, chunk);
+ 			if (nr > 0 && copy_to_user(user_buf, kbuf, nr)) {
+ 				ret = -EFAULT;
+@@ -128,7 +356,7 @@ static int do_remote_rw(struct mem_rw_req *req, bool write)
+ 	return (int)(req->size - remaining);
+ }
+ 
+-static long do_batch_read(void __user *argp)
++static long do_batch_read(struct mem_rw_file_ctx *ctx, void __user *argp)
+ {
+ 	struct batch_read_req *req;
+ 	struct mm_struct *mm;
+@@ -159,6 +387,10 @@ static long do_batch_read(void __user *argp)
+ 		u32 size = req->sizes[i];
+ 		void *data = &req->data[i * MEM_RW_BATCH_DATA_SIZE];
+ 
++		ret = mem_rw_session_check(ctx);
++		if (ret)
++			break;
++
+ 		if (size > MEM_RW_BATCH_DATA_SIZE) {
+ 			req->status[i] = -EMSGSIZE;
+ 			continue;
+@@ -178,7 +410,7 @@ static long do_batch_read(void __user *argp)
+ 	}
+ 
+ 	mmput(mm);
+-	if (copy_to_user(argp, req, sizeof(*req)))
++	if (!ret && copy_to_user(argp, req, sizeof(*req)))
+ 		ret = -EFAULT;
+ 
+ out_free:
+@@ -188,30 +420,95 @@ out_free:
+ 
+ static long mem_rw_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+ {
++	struct mem_rw_file_ctx *ctx = filp->private_data;
+ 	struct mem_rw_req req;
+ 	void __user *argp = (void __user *)arg;
++	int ret;
+ 
+ 	if (!capable(CAP_SYS_PTRACE))
+ 		return -EPERM;
+ 
+ 	switch (cmd) {
++	case MEM_RW_BEGIN_SESSION:
++		return mem_rw_begin_session(ctx, argp);
++	case MEM_RW_RENEW_SESSION:
++		return mem_rw_renew_session(ctx, argp);
++	case MEM_RW_REVOKE_SESSION:
++		return mem_rw_revoke_session(ctx, argp);
+ 	case MEM_RW_READ:
++		ret = mem_rw_session_check(ctx);
++		if (ret)
++			return ret;
+ 		if (copy_from_user(&req, argp, sizeof(req)))
+ 			return -EFAULT;
+-		return do_remote_rw(&req, 0);
++		return do_remote_rw(ctx, &req, false);
+ 	case MEM_RW_WRITE:
++		ret = mem_rw_session_check(ctx);
++		if (ret)
++			return ret;
+ 		if (copy_from_user(&req, argp, sizeof(req)))
+ 			return -EFAULT;
+-		return do_remote_rw(&req, 1);
++		return do_remote_rw(ctx, &req, true);
+ 	case IOCTL_BATCH_READ:
+-		return do_batch_read(argp);
++		ret = mem_rw_session_check(ctx);
++		if (ret)
++			return ret;
++		return do_batch_read(ctx, argp);
+ 	default:
+ 		return -ENOTTY;
+ 	}
+ }
+ 
++static int mem_rw_open(struct inode *inode, struct file *filp)
++{
++	struct mem_rw_file_ctx *ctx;
++	int ret;
++
++	if (!capable(CAP_SYS_PTRACE))
++		return -EPERM;
++
++	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
++	if (!ctx)
++		return -ENOMEM;
++	mutex_init(&ctx->lock);
++
++	if (atomic_cmpxchg(&mem_rw_opened, 0, 1)) {
++		kfree_sensitive(ctx);
++		return -EBUSY;
++	}
++
++	filp->private_data = ctx;
++	ret = nonseekable_open(inode, filp);
++	if (ret) {
++		filp->private_data = NULL;
++		kfree_sensitive(ctx);
++		atomic_set(&mem_rw_opened, 0);
++	}
++
++	return ret;
++}
++
++static int mem_rw_release(struct inode *inode, struct file *filp)
++{
++	struct mem_rw_file_ctx *ctx = filp->private_data;
++
++	if (!ctx)
++		return 0;
++
++	mutex_lock(&ctx->lock);
++	mem_rw_session_clear_locked(ctx, false);
++	mutex_unlock(&ctx->lock);
++	filp->private_data = NULL;
++	kfree_sensitive(ctx);
++	atomic_set(&mem_rw_opened, 0);
++
++	return 0;
++}
++
+ static const struct file_operations mem_rw_fops = {
+ 	.owner          = THIS_MODULE,
++	.open           = mem_rw_open,
++	.release        = mem_rw_release,
+ 	.unlocked_ioctl = mem_rw_ioctl,
+ 	.compat_ioctl   = mem_rw_ioctl,
+ 	.llseek         = no_llseek,
+@@ -249,4 +546,4 @@ module_exit(mem_rw_exit);
+ MODULE_LICENSE("GPL");
+ MODULE_AUTHOR("demo");
+ MODULE_DESCRIPTION("Read/write remote process memory");
+-MODULE_VERSION("0.6");
++MODULE_VERSION("0.7");
+diff --git a/drivers/mem_rw/mem_rw_ioctl.h b/drivers/mem_rw/mem_rw_ioctl.h
+index 7ef6496..61a2eac 100644
+--- a/drivers/mem_rw/mem_rw_ioctl.h
++++ b/drivers/mem_rw/mem_rw_ioctl.h
+@@ -1,3 +1,5 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++
+ #ifndef MEM_RW_IOCTL_H
+ #define MEM_RW_IOCTL_H
+ 
+@@ -23,11 +25,36 @@ struct batch_read_req {
+ 	__s32 status[MEM_RW_BATCH_MAX];
+ };
+ 
++/*
++ * Session ABI version 1. All fields are fixed-width and reserved fields must
++ * be zero. session_id is an opaque correlation value, not an authentication
++ * token. expires_at_boottime_ns is output-only and uses CLOCK_BOOTTIME.
++ */
++#define MEM_RW_SESSION_ABI_VERSION       1
++#define MEM_RW_SESSION_MIN_LEASE_MS      1000U
++#define MEM_RW_SESSION_DEFAULT_LEASE_MS 10000U
++#define MEM_RW_SESSION_MAX_LEASE_MS     30000U
++
++struct mem_rw_session_req {
++	__u32 version;                  /* in: MEM_RW_SESSION_ABI_VERSION */
++	__u32 lease_ms;                 /* in/out: 0 requests the default */
++	__u64 session_id;               /* in/out: 0 only for BEGIN */
++	__u64 expires_at_boottime_ns;   /* out: ignored on input */
++	__u64 flags;                    /* in: must be zero */
++	__u64 reserved[2];              /* in: must be zero */
++};
++
+ #define MEM_RW_MAGIC   'M'
+ #define MEM_RW_READ    _IOWR(MEM_RW_MAGIC, 1, struct mem_rw_req)
+ #define MEM_RW_WRITE   _IOWR(MEM_RW_MAGIC, 2, struct mem_rw_req)
+ /* batch_read_req is larger than the ioctl size field can represent. */
+ #define IOCTL_BATCH_READ _IO(MEM_RW_MAGIC, 3)
++#define MEM_RW_BEGIN_SESSION \
++	_IOWR(MEM_RW_MAGIC, 4, struct mem_rw_session_req)
++#define MEM_RW_RENEW_SESSION \
++	_IOWR(MEM_RW_MAGIC, 5, struct mem_rw_session_req)
++#define MEM_RW_REVOKE_SESSION \
++	_IOW(MEM_RW_MAGIC, 6, struct mem_rw_session_req)
+ 
+ #define MEM_RW_DEV_NAME  "mem_rw"
+ 

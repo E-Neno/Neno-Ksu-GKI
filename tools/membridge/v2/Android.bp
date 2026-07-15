@@ -1,0 +1,37 @@
+cc_defaults {
+    name: "membridge_v2_defaults",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: ["membridge_v2_common.c"],
+    cflags: [
+        "-std=gnu11",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fstack-protector-strong",
+        "-D_FORTIFY_SOURCE=2",
+    ],
+    ldflags: [
+        "-Wl,-z,max-page-size=16384",
+        "-Wl,-z,noexecstack",
+        "-Wl,-z,now",
+        "-Wl,-z,relro",
+    ],
+    strip: {
+        all: true,
+    },
+}
+
+cc_binary {
+    name: "membridge_worker",
+    defaults: ["membridge_v2_defaults"],
+    srcs: ["membridge_worker.c"],
+    init_rc: ["init.membridge.rc"],
+    required: ["membridge_gateway"],
+}
+
+cc_binary {
+    name: "membridge_gateway",
+    defaults: ["membridge_v2_defaults"],
+    srcs: ["membridge_gateway.c"],
+}

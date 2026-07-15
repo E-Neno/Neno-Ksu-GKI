@@ -1,0 +1,2 @@
+# Merge into the target's active vendor or ODM ueventd.rc.
+/dev/mem_rw 0600 root root

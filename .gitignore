@@ -12,6 +12,15 @@ src/GKI_KernelSU_SUSFS/
 *.ko
 *.o
 *.a
+build/tools/membridge_daemon
+build/tools/membridge_tls_proxy*
+build/tools/membridge_pki*
+build/tools/membridge*.token
+build/tools/membridge-v2/
+build/toolchains/
+build/membridge-pki/
+tools/membridge/*.token
+/membridge_daemon.plist
 out/
 dist/
 __pycache__/

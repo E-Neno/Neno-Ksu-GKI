@@ -1,4 +1,10 @@
-# K80 Pro Root 与内核构建：从零到精通
+# 过时文档：K80 Pro Root 与内核构建：从零到精通
+
+> 状态：此文档仅保留历史参考，里面关于 SUSFS/VFS 导致 WiFi/蓝牙/数据失效的判断已经被后续实测推翻。当前权威文档请看：
+>
+> `D:\Neno-Ksu-GKI\docs\K80P-内核开发手册.md`
+>
+> 已确认的新结论：WiFi/蓝牙失效的直接原因是 vendor `cfg80211.ko` 需要 `rfkill_*` 符号，而内核配置为 `CONFIG_RFKILL=m` 且 vendor 没有 `rfkill.ko`。当前稳定修复是 `CONFIG_RFKILL=y`，并把 `net/rfkill/rfkill.ko` 从 `common/modules.bzl` 的模块输出清单移除。
 
 > 写给两周前啥也不会的自己，也写给每一个想折腾 K80 Pro 内核的人。
 

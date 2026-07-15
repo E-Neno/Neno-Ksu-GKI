@@ -1,0 +1,152 @@
+type vendor_membridge_worker, domain;
+type vendor_membridge_worker_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(vendor_membridge_worker)
+
+type vendor_membridge_gateway, domain;
+type vendor_membridge_gateway_exec, exec_type, vendor_file_type, file_type;
+domain_auto_trans(vendor_membridge_worker, vendor_membridge_gateway_exec,
+                  vendor_membridge_gateway)
+
+type vendor_membridge_data_file, file_type, data_file_type;
+type vendor_membridge_token_file, file_type, data_file_type;
+type vendor_membridge_socket, file_type;
+type vendor_membridge_device, dev_type;
+
+# The init service starts with these five capabilities. The worker drops
+# SETUID/SETGID/SETPCAP after the gateway transition and retains KILL plus
+# SYS_PTRACE so it can supervise only the gateway target allowed below.
+allow vendor_membridge_worker self:capability {
+    kill
+    setgid
+    setuid
+    setpcap
+    sys_ptrace
+};
+allow vendor_membridge_gateway self:capability { setgid setuid setpcap };
+
+# Fixed gateway exec transition and lifecycle supervision.
+allow vendor_membridge_worker vendor_membridge_gateway_exec:file {
+    execute
+    getattr
+    map
+    open
+    read
+};
+allow vendor_membridge_worker vendor_membridge_gateway:process {
+    getattr
+    signal
+    sigkill
+    sigchld
+};
+
+# Root-only token storage.
+allow vendor_membridge_worker vendor_membridge_data_file:dir {
+    getattr
+    open
+    read
+    search
+};
+allow vendor_membridge_worker vendor_membridge_token_file:file {
+    getattr
+    open
+    read
+};
+
+# Dedicated device type. The ioctl xperm list intentionally excludes
+# MEM_RW_WRITE (0x4d02) and legacy single-read (0x4d01).
+allow vendor_membridge_worker vendor_membridge_device:chr_file {
+    getattr
+    ioctl
+    open
+    read
+};
+allowxperm vendor_membridge_worker vendor_membridge_device:chr_file ioctl {
+    0x4d03
+    0x4d04
+    0x4d05
+    0x4d06
+};
+
+# Worker-created SOCK_SEQPACKET control channel.
+allow vendor_membridge_worker self:unix_dgram_socket {
+    create
+    getattr
+    getopt
+    read
+    setopt
+    shutdown
+    write
+};
+allow vendor_membridge_gateway vendor_membridge_worker:fd use;
+allow vendor_membridge_gateway vendor_membridge_worker:unix_dgram_socket {
+    getattr
+    getopt
+    read
+    setopt
+    shutdown
+    write
+};
+
+# The pathname socket is created by init, inherited by the worker, and passed
+# once to the gateway. The code independently verifies its exact path/owner.
+allow vendor_membridge_worker init:fd use;
+allow vendor_membridge_gateway init:fd use;
+allow vendor_membridge_worker init:unix_stream_socket {
+    getattr
+    getopt
+    listen
+    setopt
+};
+allow vendor_membridge_gateway init:unix_stream_socket {
+    accept
+    getattr
+    getopt
+    read
+    setopt
+    shutdown
+    write
+};
+allow vendor_membridge_worker vendor_membridge_socket:unix_stream_socket {
+    getattr
+    getopt
+    listen
+    setopt
+};
+allow vendor_membridge_gateway vendor_membridge_socket:unix_stream_socket {
+    accept
+    getattr
+    getopt
+    read
+    setopt
+    shutdown
+    write
+};
+allow vendor_membridge_worker vendor_membridge_socket:sock_file getattr;
+allow vendor_membridge_gateway vendor_membridge_socket:sock_file getattr;
+allow vendor_membridge_gateway self:unix_stream_socket {
+    accept
+    getattr
+    getopt
+    read
+    setopt
+    shutdown
+    write
+};
+
+# /dev/null stdio and self/peer proc checks used by the fail-closed boundary.
+allow vendor_membridge_worker null_device:chr_file rw_file_perms;
+allow vendor_membridge_gateway null_device:chr_file rw_file_perms;
+allow vendor_membridge_worker selinuxfs:file r_file_perms;
+allow vendor_membridge_gateway selinuxfs:file r_file_perms;
+allow vendor_membridge_worker proc_security:file r_file_perms;
+allow vendor_membridge_gateway proc_security:file r_file_perms;
+allow vendor_membridge_worker self:dir r_dir_perms;
+allow vendor_membridge_worker self:file r_file_perms;
+allow vendor_membridge_gateway self:dir r_dir_perms;
+allow vendor_membridge_gateway self:file r_file_perms;
+allow vendor_membridge_worker vendor_membridge_gateway:dir r_dir_perms;
+allow vendor_membridge_worker vendor_membridge_gateway:file r_file_perms;
+
+# The future TLS proxy domain must receive only these two socket permissions:
+#   allow <proxy_domain> vendor_membridge_socket:sock_file write;
+#   allow <proxy_domain> vendor_membridge_gateway:unix_stream_socket connectto;

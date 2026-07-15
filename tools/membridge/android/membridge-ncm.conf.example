@@ -1,0 +1,21 @@
+# Copy this file to a root-only Android path and point MEMBRIDGE_NCM_CONFIG at it.
+# The script parses key=value lines without executing the file. Do not put
+# private keys in this file.
+
+NCM_INTERFACE=usb0
+NCM_DEVICE_IP=192.168.42.1
+NCM_PEER_IP=192.168.42.2
+NCM_PREFIX_LENGTH=30
+NCM_USB_FUNCTIONS=ncm,adb
+NCM_PORT=27443
+
+MEMBRIDGE_TRUSTED_DIR=/data/adb/membridge
+MEMBRIDGE_RUNTIME_DIR=/data/adb/membridge/runtime
+MEMBRIDGE_PKI_DIR=/data/adb/membridge/pki
+MEMBRIDGE_TOKEN_FILE=/data/adb/membridge/pki/membridge.token
+MEMBRIDGE_DAEMON=/data/adb/membridge/membridge_daemon
+MEMBRIDGE_PROXY=/data/adb/membridge/membridge_tls_proxy
+MEMBRIDGE_GATEWAY_UID=9999
+# Set to 1 only for a temporary, controlled hardware test. Production must use
+# dedicated Android identities and SELinux domains.
+MEMBRIDGE_ALLOW_SHARED_UID_TEST=0

@@ -1,0 +1,3 @@
+# Replace the placeholder with this integration directory in the device tree.
+TARGET_FS_CONFIG_GEN += device/<vendor>/<product>/membridge/config.fs
+BOARD_VENDOR_SEPOLICY_DIRS += device/<vendor>/<product>/membridge/sepolicy/vendor
