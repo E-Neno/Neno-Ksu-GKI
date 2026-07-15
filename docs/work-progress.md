@@ -303,3 +303,49 @@ The completed MemBridge implementation and its supporting project documentation 
 
 ### Remaining issues
 The commit has not been pushed. Numerous unrelated build outputs, source trees, diagnostics, packages, legacy tools, and historical patches remain untracked exactly as found. Production Android policy compilation, real domain transition, session-gate kernel/boot testing, TLS proxy domain integration, NCM hardware validation, and removal of the underlying write ioctl remain separate engineering work.
+
+## 2026-07-16 - Publish MemBridge integration branch
+
+### Current progress
+Local commit `723c13913e65fd3ad1f50cd326f52aeeef032949` is verified on `main`, which is one commit ahead of `origin/main`. The remote has no `codex/membridge-android-integration` branch, and unrelated untracked workspace state remains outside Git.
+
+### Objective
+Publish the completed MemBridge integration commit to `origin` without pushing directly to `main`.
+
+### Scope
+Create local branch `codex/membridge-android-integration`, push it to `origin`, verify the remote branch resolves to the expected commit, and record the result. Excludes pushing `main`, creating a pull request, modifying device/USB state, builds, and staging unrelated files.
+
+### Acceptance criteria
+- The feature branch is created from the verified MemBridge commit.
+- The remote branch is published and tracks `origin/codex/membridge-android-integration`.
+- Remote commit verification succeeds and unrelated untracked files remain untouched.
+
+### Status
+Completed
+
+### Current step
+The feature branch is published, upstream tracking is configured, and the completion record is ready for its follow-up commit.
+
+### Next action
+Create a pull request only after an explicit user request; otherwise continue Android platform integration in a separate task.
+
+### Changed state
+- Local branch `codex/membridge-android-integration` was created from the verified MemBridge commit.
+- Remote branch `origin/codex/membridge-android-integration` was created and configured as the local upstream.
+- `origin/main` was not modified; unrelated untracked files remain untouched.
+
+### Checkpoints
+- 01:05 - Confirmed HEAD `723c139`, `main` ahead of `origin/main` by one commit, clean tracked state, configured GitHub origin, and no local or remote branch named `codex/membridge-android-integration`. Next action is feature-branch creation followed by the first push.
+- 01:06 - Created `codex/membridge-android-integration`, pushed it with upstream tracking, and verified `git ls-remote` resolved the new branch to feature commit `723c13913e65fd3ad1f50cd326f52aeeef032949`. GitHub reported the branch is available for a pull request. Next action is a documentation-only completion commit and normal fast-forward push.
+
+### Outcome
+The MemBridge integration is published on a dedicated remote feature branch without changing `origin/main`. The existing feature commit was transferred intact and independently verified by its remote object ID. No pull request, force push, device action, build, or unrelated file staging occurred.
+
+### Verification
+- Local branch name and HEAD were checked after creation.
+- `git push -u` succeeded and configured `origin/codex/membridge-android-integration` as upstream.
+- `git ls-remote --heads` returned the expected feature commit ID for the new branch before this record-only follow-up.
+- Tracked changes remain limited to this completion record; unrelated untracked workspace state is unchanged.
+
+### Remaining issues
+No pull request was created. The local `main` branch still contains the feature commit while `origin/main` remains unchanged; future integration should use the published feature branch or an explicitly requested pull request.
