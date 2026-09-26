@@ -1,0 +1,21 @@
+on post-fs-data
+    mkdir /data/vendor/membridge 0700 root root
+    mkdir /data/vendor/membridge/tls 0700 root root
+    restorecon_recursive /data/vendor/membridge/tls
+
+# Deliberately disabled. Start only after the worker reports final readiness.
+service vendor.membridge_tls_proxy /vendor/bin/membridge_tls_proxy --listen 127.0.0.1:27443 --client-ca /data/vendor/membridge/tls/ca-cert.pem --cert /data/vendor/membridge/tls/server-cert.pem --key /data/vendor/membridge/tls/server-key.pem --client-allowlist /data/vendor/membridge/tls/client-allowlist.txt --max-connections 1
+    class late_start
+    user root
+    group root
+    capabilities SETGID SETUID
+    disabled
+    oneshot
+
+service vendor.membridge_tls_proxy_softap /data/vendor/membridge/bin/membridge_tls_proxy --listen-runtime /data/vendor/membridge/softap.runtime --peer-ip-file /data/vendor/membridge/softap.peer --softap-commit-file /data/vendor/membridge/softap.host-commit --client-ca /data/vendor/membridge/tls/ca-cert.pem --cert /data/vendor/membridge/tls/server-cert.pem --key /data/vendor/membridge/tls/server-key.pem --client-allowlist /data/vendor/membridge/tls/client-allowlist.txt --max-connections 1
+    class late_start
+    user root
+    group root
+    capabilities SETGID SETUID NET_RAW
+    disabled
+    oneshot

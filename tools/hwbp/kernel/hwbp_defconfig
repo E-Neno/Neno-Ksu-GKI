@@ -1,0 +1,3 @@
+# ARM64 task hardware-breakpoint capture driver
+CONFIG_ANDROID_HWBP=y
+CONFIG_ANDROID_HWBP_MEM_READ=y

@@ -1,0 +1,38 @@
+diff --git a/kernel/selinux/selinux.c b/kernel/selinux/selinux.c
+index 90a0de0d..7d140871 100644
+--- a/kernel/selinux/selinux.c
++++ b/kernel/selinux/selinux.c
+@@ -63,7 +63,7 @@ void setup_selinux(const char *domain, struct cred *cred)
+ 
+ void setup_ksu_cred(void)
+ {
+-    if (ksu_cred && transive_to_domain(KERNEL_SU_CONTEXT, ksu_cred, false)) {
++    if (transive_to_domain(KERNEL_SU_CONTEXT, ksu_cred, false)) {
+         pr_err("setup ksu cred failed.\n");
+     }
+ }
+@@ -195,6 +195,11 @@ bool is_ksu_domain(void)
+     return is_task_ksu_domain(current_cred());
+ }
+ 
++bool susfs_is_current_ksu_domain(void)
++{
++    return is_ksu_domain();
++}
++
+ bool is_zygote(const struct cred *cred)
+ {
+     return is_sid_match(cred, cached_zygote_sid, ZYGOTE_CONTEXT);
+diff --git a/kernel/selinux/selinux.h b/kernel/selinux/selinux.h
+index a17ed226..de86ae71 100644
+--- a/kernel/selinux/selinux.h
++++ b/kernel/selinux/selinux.h
+@@ -25,6 +25,8 @@ bool is_task_ksu_domain(const struct cred *cred);
+ 
+ bool is_ksu_domain();
+ 
++bool susfs_is_current_ksu_domain(void);
++
+ bool is_zygote(const struct cred *cred);
+ 
+ bool is_init(const struct cred *cred);

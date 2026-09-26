@@ -1,0 +1,1088 @@
+#!/system/bin/sh
+set -eu
+
+DATA=/data/vendor/membridge
+BIN=${0%/*}
+PORT=27443
+OVERLAY_PORT=27078
+FW_SAP_IN=MBRIDGE_SAP_IN
+FW_SAP_OUT=MBRIDGE_SAP_OUT
+MCP_PORT=5322
+FW_LAN_IN=MBRIDGE_LAN_IN
+FW_LAN_OUT=MBRIDGE_LAN_OUT
+LAN_SETUP_SERVICE=vendor.membridge_lan_setup
+LAN_WATCHDOG_SERVICE=vendor.membridge_lan_watchdog
+LAN_TEARDOWN_SERVICE=vendor.membridge_lan_teardown
+LAN_STATE=$DATA/lan.state
+LAN_LOG=$DATA/lan-up.log
+LAN_CONFIG=$DATA/lan.config
+LAN_INTERFACE=$DATA/lan.interface
+LAN_ADDRESS=$DATA/lan.address
+LAN_PEER=$DATA/lan.peer
+SOFTAP_SETUP_SERVICE=vendor.membridge_softap_setup
+SOFTAP_WATCHDOG_SERVICE=vendor.membridge_softap_watchdog
+SOFTAP_TEARDOWN_SERVICE=vendor.membridge_softap_teardown
+SOFTAP_STATE=$DATA/softap.state
+SOFTAP_LOG=$DATA/softap-up.log
+SOFTAP_DIAGNOSTICS=$DATA/softap.diagnostics
+SOFTAP_HOST_COMMIT=$DATA/softap.host-commit
+SOFTAP_PEER_FILE=$DATA/softap.peer
+SOFTAP_EXPECTED_PEER_FILE=$DATA/softap.expected-peer
+OVERLAY_TRANSPORT=$DATA/overlay.transport
+TLS=$DATA/tls
+TLS_PREVIOUS=$DATA/tls.previous
+TLS_PENDING=$DATA/tls.pending
+TLS_FAILED=$DATA/tls.failed
+CREDENTIAL_PENDING=$DATA/credentials.pending
+CREDENTIAL_PENDING_PHASE=$DATA/credentials.pending.phase
+CREDENTIAL_PENDING_REVOKED=$DATA/credentials.pending.revoked
+CREDENTIAL_REVOKED=$DATA/credentials.revoked
+
+die() {
+    echo "membridge-product: $*" >&2
+    exit 1
+}
+
+require_root() {
+    [ "$(id -u)" = 0 ] || die "root is required"
+}
+
+service_state() {
+    getprop "init.svc.$1"
+}
+
+wait_service() {
+    service=$1
+    wanted=$2
+    n=0
+    while [ "$n" -lt 80 ]; do
+        [ "$(service_state "$service")" = "$wanted" ] && return 0
+        n=$((n + 1))
+        sleep 0.1
+    done
+    return 1
+}
+
+write_runtime_file() {
+    path=$1
+    value=$2
+    printf '%s\n' "$value" >"$path"
+    chmod 0600 "$path"
+    chown 0:0 "$path"
+    chcon u:object_r:vendor_membridge_data_file:s0 "$path"
+}
+
+try_start_loopback() {
+    [ ! -f "$CREDENTIAL_REVOKED" ] || return 1
+    setprop ctl.start vendor.membridge_worker
+    wait_service vendor.membridge_worker running || return 1
+    setprop ctl.start vendor.membridge_tls_proxy
+    wait_service vendor.membridge_tls_proxy running || return 1
+}
+
+start_loopback() {
+    [ ! -f "$CREDENTIAL_REVOKED" ] || die "Host credentials are revoked"
+    try_start_loopback || die "loopback bridge did not start"
+}
+
+stop_proxies() {
+    setprop ctl.stop vendor.membridge_tls_proxy
+    setprop ctl.stop vendor.membridge_tls_proxy_softap
+    wait_service vendor.membridge_tls_proxy_softap stopped || true
+}
+
+stop_bridge() {
+    stop_proxies
+    setprop ctl.stop vendor.membridge_worker
+    wait_service vendor.membridge_tls_proxy stopped || true
+    wait_service vendor.membridge_worker stopped || true
+}
+
+validate_generation() {
+    generation=$1
+    case "$generation" in
+        ''|*[!a-z0-9-]*|-*|*-) die "invalid credential generation" ;;
+    esac
+    [ "${#generation}" -le 64 ] || die "credential generation is too long"
+}
+
+cleanup_credential_dir() {
+    dir=$1
+    [ -d "$dir" ] || return 0
+    for name in ca-cert.pem client-allowlist.txt generation membridge.token \
+            server-cert.pem server-key.pem; do
+        rm -f "$dir/$name" "$dir/$name.new"
+    done
+    rmdir "$dir" 2>/dev/null || die "unexpected file in credential directory $dir"
+}
+
+credential_dir_complete() {
+    dir=$1
+    [ -d "$dir" ] || return 1
+    for name in ca-cert.pem client-allowlist.txt generation membridge.token \
+            server-cert.pem server-key.pem; do
+        [ -f "$dir/$name" ] || return 1
+    done
+    [ "$(ls -A1 "$dir" | wc -l)" -eq 6 ] || return 1
+}
+
+label_credential_dir() {
+    dir=$1
+    chown 0:0 "$dir"
+    chmod 0700 "$dir"
+    chcon u:object_r:vendor_membridge_tls_file:s0 "$dir"
+    for name in ca-cert.pem client-allowlist.txt server-cert.pem server-key.pem; do
+        chown 0:0 "$dir/$name"
+        chmod 0600 "$dir/$name"
+        chcon u:object_r:vendor_membridge_tls_file:s0 "$dir/$name"
+    done
+    chown 0:0 "$dir/membridge.token" "$dir/generation"
+    chmod 0600 "$dir/membridge.token" "$dir/generation"
+    chcon u:object_r:vendor_membridge_token_file:s0 "$dir/membridge.token"
+    chcon u:object_r:vendor_membridge_data_file:s0 "$dir/generation"
+}
+
+validate_staged_credentials() {
+    source=$1
+    generation=$2
+    expected_source="/data/local/tmp/membridge-credentials-$generation"
+    [ "$source" = "$expected_source" ] || die "credential source is outside the fixed staging path"
+    [ -d "$source" ] || die "credential staging directory is missing"
+    expected=$(printf '%s\n' ca-cert.pem client-allowlist.txt membridge.token \
+        server-cert.pem server-key.pem)
+    actual=$(LC_ALL=C ls -A1 "$source")
+    [ "$actual" = "$expected" ] || die "credential staging allowlist mismatch"
+    for name in ca-cert.pem client-allowlist.txt membridge.token server-cert.pem \
+            server-key.pem; do
+        [ -f "$source/$name" ] && [ ! -L "$source/$name" ] ||
+            die "credential staging file is invalid: $name"
+    done
+    [ "$(wc -c <"$source/membridge.token")" -eq 32 ] ||
+        die "credential token must contain exactly 32 bytes"
+}
+
+prepare_pending_credentials() {
+    source=$1
+    generation=$2
+    cleanup_credential_dir "$TLS_PENDING"
+    mkdir "$TLS_PENDING"
+    for name in ca-cert.pem client-allowlist.txt membridge.token server-cert.pem \
+            server-key.pem; do
+        cp "$source/$name" "$TLS_PENDING/$name.new"
+        chown 0:0 "$TLS_PENDING/$name.new"
+        chmod 0600 "$TLS_PENDING/$name.new"
+        mv "$TLS_PENDING/$name.new" "$TLS_PENDING/$name"
+    done
+    printf '%s\n' "$generation" >"$TLS_PENDING/generation"
+    label_credential_dir "$TLS_PENDING"
+    "$BIN/membridge_tls_proxy" --check-credentials \
+        --client-ca "$TLS_PENDING/ca-cert.pem" \
+        --cert "$TLS_PENDING/server-cert.pem" \
+        --key "$TLS_PENDING/server-key.pem" \
+        --client-allowlist "$TLS_PENDING/client-allowlist.txt" ||
+        die "credential validation failed"
+}
+
+credentials_apply() {
+    source=${1:-}
+    generation=${2:-}
+    validate_generation "$generation"
+    [ "$(getprop sys.usb.config)" = adb ] || die "credential changes require USB adb mode"
+    [ ! -f "$CREDENTIAL_PENDING" ] || die "another credential transaction is pending"
+    credential_dir_complete "$TLS" || die "current credential generation is incomplete"
+    validate_staged_credentials "$source" "$generation"
+    prepare_pending_credentials "$source" "$generation"
+    was_revoked=0
+    [ ! -f "$CREDENTIAL_REVOKED" ] || was_revoked=1
+    write_runtime_file "$CREDENTIAL_PENDING" "$generation"
+    write_runtime_file "$CREDENTIAL_PENDING_PHASE" prepared
+    if [ "$was_revoked" -eq 1 ]; then
+        write_runtime_file "$CREDENTIAL_PENDING_REVOKED" revoked
+    else
+        rm -f "$CREDENTIAL_PENDING_REVOKED"
+    fi
+    stop_bridge
+    cleanup_credential_dir "$TLS_FAILED"
+    cleanup_credential_dir "$TLS_PREVIOUS"
+    write_runtime_file "$CREDENTIAL_PENDING_PHASE" switching
+    mv "$TLS" "$TLS_PREVIOUS"
+    mv "$TLS_PENDING" "$TLS"
+    write_runtime_file "$CREDENTIAL_PENDING_PHASE" active
+    rm -f "$CREDENTIAL_REVOKED"
+    if try_start_loopback; then
+        echo "membridge-product: credential generation staged: $generation"
+        return 0
+    fi
+
+    stop_bridge
+    mv "$TLS" "$TLS_FAILED"
+    mv "$TLS_PREVIOUS" "$TLS"
+    [ "$was_revoked" -eq 0 ] || write_runtime_file "$CREDENTIAL_REVOKED" revoked
+    rm -f "$CREDENTIAL_PENDING" "$CREDENTIAL_PENDING_PHASE" \
+        "$CREDENTIAL_PENDING_REVOKED"
+    try_start_loopback 2>/dev/null || true
+    cleanup_credential_dir "$TLS_FAILED"
+    die "new credential generation did not start; previous generation restored"
+}
+
+credentials_commit() {
+    generation=${1:-}
+    validate_generation "$generation"
+    [ -r "$CREDENTIAL_PENDING" ] || die "no credential transaction is pending"
+    [ "$(cat "$CREDENTIAL_PENDING")" = "$generation" ] || die "pending generation mismatch"
+    [ "$(cat "$TLS/generation")" = "$generation" ] || die "active generation mismatch"
+    [ "$(service_state vendor.membridge_tls_proxy)" = running ] ||
+        die "loopback proxy is not running"
+    rm -f "$CREDENTIAL_PENDING" "$CREDENTIAL_PENDING_PHASE" \
+        "$CREDENTIAL_PENDING_REVOKED"
+    echo "membridge-product: credential generation committed: $generation"
+}
+
+credentials_rollback() {
+    restore_revoked=0
+    [ ! -f "$CREDENTIAL_PENDING_REVOKED" ] || restore_revoked=1
+    if [ -f "$CREDENTIAL_PENDING" ]; then
+        pending_generation=$(cat "$CREDENTIAL_PENDING")
+        pending_phase=$(cat "$CREDENTIAL_PENDING_PHASE" 2>/dev/null || true)
+        case "$pending_phase" in
+            prepared)
+                cleanup_credential_dir "$TLS_PENDING"
+                rm -f "$CREDENTIAL_PENDING" "$CREDENTIAL_PENDING_PHASE" \
+                    "$CREDENTIAL_PENDING_REVOKED"
+                [ "$restore_revoked" -eq 0 ] || write_runtime_file "$CREDENTIAL_REVOKED" revoked
+                echo "membridge-product: prepared credential transaction aborted"
+                return 0
+                ;;
+            switching)
+                if ! credential_dir_complete "$TLS" &&
+                        credential_dir_complete "$TLS_PREVIOUS"; then
+                    mv "$TLS_PREVIOUS" "$TLS"
+                fi
+                if credential_dir_complete "$TLS" &&
+                        [ "$(cat "$TLS/generation")" != "$pending_generation" ]; then
+                    cleanup_credential_dir "$TLS_PENDING"
+                    rm -f "$CREDENTIAL_PENDING" "$CREDENTIAL_PENDING_PHASE" \
+                        "$CREDENTIAL_PENDING_REVOKED"
+                    [ "$restore_revoked" -eq 0 ] || write_runtime_file "$CREDENTIAL_REVOKED" revoked
+                    echo "membridge-product: interrupted credential switch restored"
+                    return 0
+                fi
+                ;;
+            active) ;;
+            *) die "invalid credential transaction phase" ;;
+        esac
+    fi
+    credential_dir_complete "$TLS" || die "current credential generation is incomplete"
+    credential_dir_complete "$TLS_PREVIOUS" || die "previous credential generation is unavailable"
+    stop_bridge
+    cleanup_credential_dir "$TLS_FAILED"
+    mv "$TLS" "$TLS_FAILED"
+    mv "$TLS_PREVIOUS" "$TLS"
+    mv "$TLS_FAILED" "$TLS_PREVIOUS"
+    rm -f "$CREDENTIAL_PENDING" "$CREDENTIAL_PENDING_PHASE" \
+        "$CREDENTIAL_PENDING_REVOKED" "$CREDENTIAL_REVOKED"
+    [ "$restore_revoked" -eq 0 ] || write_runtime_file "$CREDENTIAL_REVOKED" revoked
+    [ "$restore_revoked" -eq 0 ] || {
+        echo "membridge-product: revoked credential generation restored: $(cat "$TLS/generation")"
+        return 0
+    }
+    if try_start_loopback; then
+        echo "membridge-product: credential generation restored: $(cat "$TLS/generation")"
+        return 0
+    fi
+
+    stop_bridge
+    mv "$TLS" "$TLS_FAILED"
+    mv "$TLS_PREVIOUS" "$TLS"
+    mv "$TLS_FAILED" "$TLS_PREVIOUS"
+    try_start_loopback 2>/dev/null || true
+    die "credential rollback failed; original generation restored"
+}
+
+credentials_revoke() {
+    [ ! -f "$CREDENTIAL_PENDING" ] || die "cannot revoke during a pending credential transaction"
+    write_runtime_file "$CREDENTIAL_REVOKED" revoked
+    stop_bridge
+    echo "membridge-product: all Host network credentials revoked"
+}
+
+credentials_status() {
+    state=active
+    [ ! -f "$CREDENTIAL_REVOKED" ] || state=revoked
+    [ ! -f "$CREDENTIAL_PENDING" ] || state=pending
+    echo "credentials.state=$state"
+    [ -r "$TLS/generation" ] && echo "credentials.current=$(cat "$TLS/generation")"
+    [ -r "$TLS_PREVIOUS/generation" ] && echo "credentials.previous=$(cat "$TLS_PREVIOUS/generation")"
+    return 0
+}
+
+# SoftAP data plane is the only network transport owned by this module.
+# enable/disable the hotspot, never assign addresses on a Wi-Fi/AP
+# interface, never touch tethering/NAT/FORWARD ownership, and never
+# alter USB state. They reconcile only project-owned listeners,
+# runtime files and the MBRIDGE_SAP_* firewall chains. The discovered
+# interface/device/peer contract is additionally published atomically as
+# $OVERLAY_TRANSPORT for the DFM overlay watchdog; teardown, rollback,
+# boot reconcile removes it so consumers fail
+# closed instead of reusing stale SoftAP values.
+
+softap_diagnostics_reset() {
+    : >"$SOFTAP_DIAGNOSTICS"
+    chmod 0600 "$SOFTAP_DIAGNOSTICS"
+    chown 0:0 "$SOFTAP_DIAGNOSTICS"
+    chcon u:object_r:vendor_membridge_data_file:s0 "$SOFTAP_DIAGNOSTICS"
+}
+
+softap_diagnostics_note() {
+    key=$1
+    value=$2
+    [ -f "$SOFTAP_DIAGNOSTICS" ] || softap_diagnostics_reset
+    printf '%s=%s\n' "$key" "$value" >>"$SOFTAP_DIAGNOSTICS"
+}
+
+softap_diagnostics_phase() {
+    softap_diagnostics_note phase "$1"
+}
+
+softap_diagnostics_failure() {
+    softap_diagnostics_note "$1.failed" "$2"
+}
+
+detect_softap_interface() {
+    # Runtime-discover the AP interface from `iw dev`: exactly one UP
+    # interface of type AP is required. wlan interface names are never
+    # hardcoded.
+    candidates=$DATA/softap.candidates
+    iw dev 2>/dev/null | awk '
+        $1 == "Interface" { iface = $2; next }
+        $1 == "type" { if ($2 == "AP" && iface != "") print iface; iface = "" }
+    ' >"$candidates"
+    chmod 0600 "$candidates" 2>/dev/null || true
+    up_candidates=$DATA/softap.up-candidates
+    : >"$up_candidates"
+    while IFS= read -r candidate; do
+        [ -n "$candidate" ] || continue
+        [ -e "/sys/class/net/$candidate" ] || continue
+        state=$(cat "/sys/class/net/$candidate/operstate" 2>/dev/null || true)
+        carrier=$(cat "/sys/class/net/$candidate/carrier" 2>/dev/null || true)
+        [ "$state" = up ] || [ "$carrier" = 1 ] || continue
+        printf '%s\n' "$candidate" >>"$up_candidates"
+    done <"$candidates"
+    count=$(wc -l <"$up_candidates")
+    [ "$count" = 1 ] || return 1
+    cat "$up_candidates"
+}
+
+detect_softap_address() {
+    iface=$1
+    # Observe the Android-owned AP address. ip addr add/replace/flush is
+    # never run on a Wi-Fi/AP interface.
+    candidates=$DATA/softap.addr-candidates
+    ip -4 -o addr show dev "$iface" scope global 2>/dev/null |
+        awk '{ print $4 }' >"$candidates"
+    chmod 0600 "$candidates" 2>/dev/null || true
+    count=$(wc -l <"$candidates")
+    [ "$count" = 1 ] || return 1
+    raw=$(cat "$candidates")
+    address=${raw%%/*}
+    case "$address" in
+        10.*|192.168.*) ;;
+        172.16.*|172.17.*|172.18.*|172.19.*|172.2[0-9].*|172.3[01].*) ;;
+        *) return 1 ;;
+    esac
+    printf '%s\n' "$address"
+}
+
+softap_private_ipv4() {
+    case "$1" in
+        10.*|192.168.*) return 0 ;;
+        172.16.*|172.17.*|172.18.*|172.19.*|172.2[0-9].*|172.3[01].*) return 0 ;;
+    esac
+    return 1
+}
+
+softap_peer_candidates() {
+    iface=$1
+    device_ip=$2
+    states=$3
+    neigh=$DATA/softap.neigh
+    ip neigh show dev "$iface" 2>/dev/null | awk -v states="$states" '
+        BEGIN { split(states, wanted, ","); for (i in wanted) keep[wanted[i]] = 1 }
+        keep[$NF] { print $1 }
+    ' >"$neigh"
+    while IFS= read -r entry; do
+        case "$entry" in *.*.*) ;; *) continue ;; esac
+        [ "$entry" = "$device_ip" ] && continue
+        softap_private_ipv4 "$entry" || continue
+        printf '%s\n' "$entry"
+    done <"$neigh" | sort -u
+}
+
+detect_softap_peer() {
+    iface=$1
+    device_ip=$2
+    # The Host lifecycle may provide a root-owned, dynamically discovered
+    # peer hint over the ADB control plane. It is accepted only when that
+    # exact address is present in the current AP neighbor table; all other
+    # associated clients remain outside the project firewall rules.
+    if [ -e "$SOFTAP_EXPECTED_PEER_FILE" ]; then
+        owner=$(stat -c '%u:%g:%a' "$SOFTAP_EXPECTED_PEER_FILE" 2>/dev/null || true)
+        [ "$owner" = 0:0:600 ] || return 1
+        lines=$(wc -l <"$SOFTAP_EXPECTED_PEER_FILE" 2>/dev/null || true)
+        [ "$lines" = 1 ] || return 1
+        preferred=$(cat "$SOFTAP_EXPECTED_PEER_FILE" 2>/dev/null || true)
+        case "$preferred" in
+            *[!0-9.]*|.*|*.|*..*) return 1 ;;
+        esac
+        softap_private_ipv4 "$preferred" || return 1
+        n=0
+        while [ "$n" -lt 120 ]; do
+            active=$(softap_peer_candidates "$iface" "$device_ip" REACHABLE,DELAY,PROBE)
+            if printf '%s\n' "$active" | grep -Fxq "$preferred"; then
+                printf '%s\n' "$preferred"
+                return 0
+            fi
+            any=$(softap_peer_candidates "$iface" "$device_ip" REACHABLE,DELAY,PROBE,STALE)
+            if printf '%s\n' "$any" | grep -Fxq "$preferred"; then
+                printf '%s\n' "$preferred"
+                return 0
+            fi
+            n=$((n + 1))
+            sleep 0.25
+        done
+        return 1
+    fi
+
+    # Without a Host hint, retain the original fail-closed behavior: exactly
+    # one unambiguous active peer is required. Active REACHABLE/DELAY/PROBE
+    # entries win; STALE entries are only accepted when they are single.
+    n=0
+    while [ "$n" -lt 120 ]; do
+        active=$(softap_peer_candidates "$iface" "$device_ip" REACHABLE,DELAY,PROBE)
+        active_count=$(printf '%s\n' "$active" | grep -c . || true)
+        if [ "$active_count" = 1 ]; then
+            printf '%s\n' "$active"
+            return 0
+        fi
+        if [ "$active_count" = 0 ]; then
+            any=$(softap_peer_candidates "$iface" "$device_ip" REACHABLE,DELAY,PROBE,STALE)
+            any_count=$(printf '%s\n' "$any" | grep -c . || true)
+            if [ "$any_count" = 1 ]; then
+                printf '%s\n' "$any"
+                return 0
+            fi
+        fi
+        n=$((n + 1))
+        sleep 0.25
+    done
+    return 1
+}
+
+publish_overlay_transport() {
+    iface=$1
+    device_ip=$2
+    peer_ip=$3
+    transport=${4:-softap}
+    case "$transport" in
+        softap|lan) ;;
+        *) return 1 ;;
+    esac
+    # Atomic publish of the overlay runtime transport state consumed by
+    # the DFM overlay watchdog (dfm_l3/device/overlay-state.sh contract):
+    # write a private root-owned temp file, then rename it into place.
+    # The values mirror the SoftAP discovery contract exactly
+    # (detect_softap_interface/detect_softap_address/detect_softap_peer
+    # plus OVERLAY_PORT); no address or interface name is hardcoded.
+    tmp=$DATA/.overlay.transport.tmp.$
+    rm -f "$tmp"
+    printf 'schema=1\ntransport=%s\ninterface=%s\ndevice=%s\npeer=%s\nport=%s\n' \
+        "$transport" "$iface" "$device_ip" "$peer_ip" "$OVERLAY_PORT" >"$tmp"
+    chmod 0600 "$tmp"
+    chown 0:0 "$tmp"
+    chcon u:object_r:vendor_membridge_data_file:s0 "$tmp"
+    mv -f "$tmp" "$OVERLAY_TRANSPORT"
+}
+
+remove_overlay_transport() {
+    # Removal is the fail-closed switch: the DFM overlay watchdog treats
+    # an absent state file and never keeps using stale
+    # SoftAP addresses. productctl is the only writer/remover.
+    rm -f "$OVERLAY_TRANSPORT"
+}
+
+remove_softap_firewall() {
+    iface=${1:-}
+    if [ -n "$iface" ]; then
+        while iptables -w -D INPUT -i "$iface" -j "$FW_SAP_IN" 2>/dev/null; do :; done
+        while iptables -w -D OUTPUT -o "$iface" -j "$FW_SAP_OUT" 2>/dev/null; do :; done
+    else
+        iptables -w -S INPUT 2>/dev/null | grep -- "-j $FW_SAP_IN\$" |
+            while IFS= read -r rule; do
+                iptables -w ${rule/-A/-D} 2>/dev/null || true
+            done
+        iptables -w -S OUTPUT 2>/dev/null | grep -- "-j $FW_SAP_OUT\$" |
+            while IFS= read -r rule; do
+                iptables -w ${rule/-A/-D} 2>/dev/null || true
+            done
+    fi
+    iptables -w -F "$FW_SAP_IN" 2>/dev/null || true
+    iptables -w -X "$FW_SAP_IN" 2>/dev/null || true
+    iptables -w -F "$FW_SAP_OUT" 2>/dev/null || true
+    iptables -w -X "$FW_SAP_OUT" 2>/dev/null || true
+}
+
+install_softap_firewall() {
+    iface=$1
+    device_ip=$2
+    peer_ip=$3
+    # Separate idempotent chains owned only by the SoftAP transport.
+    iptables -w -N "$FW_SAP_IN" 2>/dev/null || iptables -w -F "$FW_SAP_IN"
+    iptables -w -N "$FW_SAP_OUT" 2>/dev/null || iptables -w -F "$FW_SAP_OUT"
+    for port in "$PORT" "$OVERLAY_PORT"; do
+        iptables -w -A "$FW_SAP_IN" -i "$iface" -s "$peer_ip/32" -d "$device_ip/32" \
+            -p tcp --dport "$port" -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT
+        iptables -w -A "$FW_SAP_IN" -i "$iface" -d "$device_ip/32" \
+            -p tcp --dport "$port" -j DROP
+        iptables -w -A "$FW_SAP_OUT" -o "$iface" -s "$device_ip/32" -d "$peer_ip/32" \
+            -p tcp --sport "$port" -m conntrack --ctstate ESTABLISHED -j ACCEPT
+    done
+    # Unrelated INPUT/OUTPUT traffic RETURNs so Android DHCP, DNS,
+    # tethering control and normal hotspot behavior keep working. No
+    # blanket INPUT/OUTPUT/FORWARD drops are installed.
+    iptables -w -A "$FW_SAP_IN" -j RETURN
+    iptables -w -A "$FW_SAP_OUT" -j RETURN
+    iptables -w -C INPUT -i "$iface" -j "$FW_SAP_IN" 2>/dev/null ||
+        iptables -w -I INPUT 1 -i "$iface" -j "$FW_SAP_IN"
+    iptables -w -C OUTPUT -o "$iface" -j "$FW_SAP_OUT" 2>/dev/null ||
+        iptables -w -I OUTPUT 1 -o "$iface" -j "$FW_SAP_OUT"
+}
+
+lan_config_value() {
+    key=$1
+    [ -r "$LAN_CONFIG" ] || return 1
+    awk -F= -v wanted="$key" '$1 == wanted { print substr($0, length($1) + 2); found=1; exit } END { exit found ? 0 : 1 }' "$LAN_CONFIG"
+}
+
+lan_valid_interface() {
+    value=$1
+    case "$value" in
+        ''|*[!A-Za-z0-9_.-]*) return 1 ;;
+    esac
+    [ "${#value}" -le 15 ]
+}
+
+lan_validate_ipv4() {
+    value=$1
+    case "$value" in
+        ''|*[!0-9.]*) return 1 ;;
+    esac
+    softap_private_ipv4 "$value" || return 1
+    printf '%s\n' "$value" | awk -F. 'NF == 4 && $1 <= 255 && $2 <= 255 && $3 <= 255 && $4 <= 255 { ok=1 } END { exit ok ? 0 : 1 }'
+}
+
+lan_validate_values() {
+    lan_iface=$1
+    lan_device_ip=$2
+    lan_peer_ip=$3
+    lan_valid_interface "$lan_iface" || die "invalid LAN interface: $lan_iface"
+    [ -e "/sys/class/net/$lan_iface" ] || die "LAN interface does not exist: $lan_iface"
+    lan_validate_ipv4 "$lan_device_ip" || die "invalid LAN device address: $lan_device_ip"
+    lan_validate_ipv4 "$lan_peer_ip" || die "invalid LAN peer address: $lan_peer_ip"
+    [ "$lan_device_ip" != "$lan_peer_ip" ] || die 'LAN device and peer addresses must differ'
+    ip -4 addr show dev "$lan_iface" 2>/dev/null | grep -q "inet $lan_device_ip/" ||
+        die "LAN device address is not assigned to $lan_iface: $lan_device_ip"
+}
+
+remove_lan_firewall() {
+    iface=${1:-}
+    if [ -n "$iface" ]; then
+        while iptables -w -D INPUT -i "$iface" -j "$FW_LAN_IN" 2>/dev/null; do :; done
+        while iptables -w -D OUTPUT -o "$iface" -j "$FW_LAN_OUT" 2>/dev/null; do :; done
+    else
+        iptables -w -S INPUT 2>/dev/null | grep -- "-j $FW_LAN_IN\$" |
+            while IFS= read -r rule; do iptables -w ${rule/-A/-D} 2>/dev/null || true; done
+        iptables -w -S OUTPUT 2>/dev/null | grep -- "-j $FW_LAN_OUT\$" |
+            while IFS= read -r rule; do iptables -w ${rule/-A/-D} 2>/dev/null || true; done
+    fi
+    iptables -w -F "$FW_LAN_IN" 2>/dev/null || true
+    iptables -w -X "$FW_LAN_IN" 2>/dev/null || true
+    iptables -w -F "$FW_LAN_OUT" 2>/dev/null || true
+    iptables -w -X "$FW_LAN_OUT" 2>/dev/null || true
+}
+
+install_lan_firewall() {
+    iface=$1
+    device_ip=$2
+    peer_ip=$3
+    iptables -w -N "$FW_LAN_IN" 2>/dev/null || iptables -w -F "$FW_LAN_IN"
+    iptables -w -N "$FW_LAN_OUT" 2>/dev/null || iptables -w -F "$FW_LAN_OUT"
+    for port in "$MCP_PORT" "$PORT" "$OVERLAY_PORT"; do
+        iptables -w -A "$FW_LAN_IN" -i "$iface" -s "$peer_ip/32" -d "$device_ip/32" \
+            -p tcp --dport "$port" -m conntrack --ctstate NEW,ESTABLISHED -j ACCEPT
+        iptables -w -A "$FW_LAN_IN" -i "$iface" -d "$device_ip/32" \
+            -p tcp --dport "$port" -j DROP
+        iptables -w -A "$FW_LAN_OUT" -o "$iface" -s "$device_ip/32" -d "$peer_ip/32" \
+            -p tcp --sport "$port" -m conntrack --ctstate ESTABLISHED -j ACCEPT
+    done
+    iptables -w -A "$FW_LAN_IN" -j RETURN
+    iptables -w -A "$FW_LAN_OUT" -j RETURN
+    iptables -w -C INPUT -i "$iface" -j "$FW_LAN_IN" 2>/dev/null ||
+        iptables -w -I INPUT 1 -i "$iface" -j "$FW_LAN_IN"
+    iptables -w -C OUTPUT -o "$iface" -j "$FW_LAN_OUT" 2>/dev/null ||
+        iptables -w -I OUTPUT 1 -o "$iface" -j "$FW_LAN_OUT"
+}
+
+lan_runtime_cleanup() {
+    iface=${1:-}
+    stop_softap_proxies
+    remove_lan_firewall "$iface"
+    rm -f "$LAN_INTERFACE" "$LAN_ADDRESS" "$LAN_PEER" "$DATA/softap.runtime" \
+        "$DATA/softap.peer" "$SOFTAP_HOST_COMMIT" \
+        "$OVERLAY_TRANSPORT"
+}
+
+lan_data_plane_live() {
+    iface=$(cat "$LAN_INTERFACE" 2>/dev/null || true)
+    device_ip=$(cat "$LAN_ADDRESS" 2>/dev/null || true)
+    peer_ip=$(cat "$LAN_PEER" 2>/dev/null || true)
+    [ -n "$iface" ] && [ -n "$device_ip" ] && [ -n "$peer_ip" ] || return 1
+    lan_validate_values "$iface" "$device_ip" "$peer_ip" >/dev/null 2>&1 || return 1
+    lan_proxy_live "$iface" "$device_ip"
+}
+
+lan_apply_values() {
+    lan_apply_iface=$1
+    lan_apply_device_ip=$2
+    lan_apply_peer_ip=$3
+    lan_validate_values "$lan_apply_iface" "$lan_apply_device_ip" "$lan_apply_peer_ip"
+    [ ! -f "$CREDENTIAL_REVOKED" ] || die 'Host credentials are revoked'
+    [ ! -f "$CREDENTIAL_PENDING" ] || die 'credential transaction is not committed'
+    write_runtime_file "$LAN_STATE" starting
+    stop_softap_proxies
+    remove_softap_firewall "$(cat "$DATA/softap.interface" 2>/dev/null || true)"
+    remove_lan_firewall "$lan_apply_iface"
+    start_loopback
+    install_lan_firewall "$lan_apply_iface" "$lan_apply_device_ip" "$lan_apply_peer_ip"
+    write_runtime_file "$LAN_INTERFACE" "$lan_apply_iface"
+    write_runtime_file "$LAN_ADDRESS" "$lan_apply_device_ip"
+    write_runtime_file "$LAN_PEER" "$lan_apply_peer_ip"
+    write_runtime_file "$SOFTAP_PEER_FILE" "$lan_apply_peer_ip"
+    write_runtime_file "$DATA/softap.runtime" "listen=$lan_apply_device_ip:$PORT
+interface=$lan_apply_iface"
+    rm -f "$SOFTAP_HOST_COMMIT"
+    : >"$SOFTAP_HOST_COMMIT"
+    chmod 0600 "$SOFTAP_HOST_COMMIT"
+    chown 0:0 "$SOFTAP_HOST_COMMIT"
+    chcon u:object_r:vendor_membridge_data_file:s0 "$SOFTAP_HOST_COMMIT"
+    publish_overlay_transport "$lan_apply_iface" "$lan_apply_device_ip" "$lan_apply_peer_ip" lan || die 'LAN overlay transport publish failed'
+    setprop ctl.start vendor.membridge_tls_proxy_softap || true
+    wait_lan_proxy_ready "$lan_apply_iface" "$lan_apply_device_ip" || die 'LAN TLS proxy listener did not become ready'
+    # LAN uses the authenticated MemBridge mTLS handshake as its host check;
+    # it does not wait for the SoftAP-only host-commit marker.
+    write_runtime_file "$LAN_STATE" ready
+    echo "membridge-product: LAN ready on $lan_apply_iface at $lan_apply_device_ip peer $lan_apply_peer_ip"
+}
+lan_read_config() {
+    lan_iface=$(lan_config_value interface 2>/dev/null || true)
+    lan_device_ip=$(lan_config_value device 2>/dev/null || true)
+    lan_peer_ip=$(lan_config_value peer 2>/dev/null || true)
+    [ -n "$lan_iface" ] && [ -n "$lan_device_ip" ] && [ -n "$lan_peer_ip" ] || return 1
+    printf '%s\n' "$lan_iface" "$lan_device_ip" "$lan_peer_ip"
+}
+
+lan_up() {
+    [ "$#" = 3 ] || die 'lan-up requires <interface> <device-ip> <peer-ip>'
+    lan_iface=$1; lan_device_ip=$2; lan_peer_ip=$3
+    lan_validate_values "$lan_iface" "$lan_device_ip" "$lan_peer_ip"
+    tmp="$LAN_CONFIG.tmp.$"
+    printf 'schema=1\ntransport=lan\ninterface=%s\ndevice=%s\npeer=%s\n' \
+        "$lan_iface" "$lan_device_ip" "$lan_peer_ip" >"$tmp"
+    chmod 0600 "$tmp"; chown 0:0 "$tmp"; chcon u:object_r:vendor_membridge_data_file:s0 "$tmp"
+    mv -f "$tmp" "$LAN_CONFIG"
+    write_runtime_file "$LAN_STATE" requested
+    setprop ctl.start "$LAN_SETUP_SERVICE"
+    echo 'membridge-product: LAN setup requested'
+}
+
+lan_apply_config() {
+    values=$(lan_read_config) || die 'LAN configuration is missing or malformed'
+    set -- $values
+    lan_apply_values "$1" "$2" "$3"
+}
+
+lan_down_request() {
+    write_runtime_file "$LAN_STATE" stopping
+    setprop ctl.start "$LAN_TEARDOWN_SERVICE"
+    echo 'membridge-product: LAN teardown requested'
+}
+
+lan_down() {
+    iface=$(cat "$LAN_INTERFACE" 2>/dev/null || true)
+    lan_runtime_cleanup "$iface"
+    rm -f "$LAN_CONFIG" "$LAN_STATE" "$LAN_LOG"
+    write_runtime_file "$LAN_STATE" stopped
+    echo 'membridge-product: LAN stopped'
+}
+
+lan_boot_reconcile() {
+    [ -r "$LAN_CONFIG" ] || return 0
+    # Keep the requested state across boot. The setup service performs the
+    # interface/address validation once Android has restored the Wi-Fi link.
+    write_runtime_file "$LAN_STATE" requested
+    setprop ctl.start "$LAN_SETUP_SERVICE"
+}
+
+lan_watchdog() {
+    while :; do
+        state=$(cat "$LAN_STATE" 2>/dev/null || true)
+        case "$state" in
+            requested|starting|awaiting-host|ready)
+                if [ -r "$LAN_CONFIG" ] && ! lan_data_plane_live; then
+                    write_runtime_file "$LAN_STATE" stale
+                    lan_runtime_cleanup "$(cat "$LAN_INTERFACE" 2>/dev/null || true)"
+                    state=stale
+                fi
+                ;;
+        esac
+        # A Wi-Fi disconnect removes the address and listener. Once the same
+        # interface/address comes back, re-run the existing setup service instead
+        # of requiring an ADB/manual lan-apply-config.
+        if [ "$state" = stale ] && [ -r "$LAN_CONFIG" ]; then
+            setprop ctl.start "$LAN_SETUP_SERVICE" || true
+        fi
+        sleep 3
+    done
+}
+lan_proxy_live() {
+    iface=$1
+    device_ip=$2
+    [ "$(service_state vendor.membridge_tls_proxy_softap)" = running ] || return 1
+    ss -ltn 2>/dev/null | grep -Fq "$device_ip%$iface:$PORT"
+}
+
+wait_lan_proxy_ready() {
+    iface=$1
+    device_ip=$2
+    stable=0
+    n=0
+    while [ "$n" -lt 40 ]; do
+        if [ "$(service_state vendor.membridge_tls_proxy_softap)" = running ] &&
+                ss -ltn 2>/dev/null | grep -Fq "$device_ip%$iface:$PORT"; then
+            stable=$((stable + 1))
+            [ "$stable" -ge 4 ] && return 0
+        else
+            stable=0
+        fi
+        n=$((n + 1))
+        sleep 0.25
+    done
+    return 1
+}
+prepare_softap_host_commit() {
+    rm -f "$SOFTAP_HOST_COMMIT"
+    : >"$SOFTAP_HOST_COMMIT"
+    chmod 0600 "$SOFTAP_HOST_COMMIT"
+    chcon u:object_r:vendor_membridge_data_file:s0 "$SOFTAP_HOST_COMMIT"
+}
+
+wait_softap_host_commit() {
+    n=0
+    while [ "$n" -lt 480 ]; do
+        [ "$(cat "$SOFTAP_HOST_COMMIT" 2>/dev/null || true)" = authenticated ] && return 0
+        n=$((n + 1))
+        sleep 0.25
+    done
+    return 1
+}
+
+stop_softap_proxies() {
+    setprop ctl.stop vendor.membridge_tls_proxy_softap
+    wait_service vendor.membridge_tls_proxy_softap stopped || true
+}
+
+softap_proxy_live() {
+    iface=$1
+    device_ip=$2
+    [ "$(service_state vendor.membridge_tls_proxy_softap)" = running ] || return 1
+    ss -ltn 2>/dev/null | grep -Fq "$device_ip%$iface:$PORT"
+}
+
+wait_softap_proxy_ready() {
+    iface=$1
+    device_ip=$2
+    stable=0
+    n=0
+    while [ "$n" -lt 40 ]; do
+        if [ "$(service_state vendor.membridge_tls_proxy_softap)" = running ] &&
+                ss -ltn 2>/dev/null |
+                    grep -Fq "$device_ip%$iface:$PORT"; then
+            stable=$((stable + 1))
+            [ "$stable" -ge 4 ] && return 0
+        else
+            stable=0
+        fi
+        n=$((n + 1))
+        sleep 0.25
+    done
+    return 1
+}
+
+softap_data_plane_live() {
+    iface=$(cat "$DATA/softap.interface" 2>/dev/null || true)
+    device_ip=$(cat "$DATA/softap.address" 2>/dev/null || true)
+    [ -n "$iface" ] || return 1
+    [ -n "$device_ip" ] || return 1
+    [ -e "/sys/class/net/$iface" ] || return 1
+    ip -4 addr show dev "$iface" 2>/dev/null |
+        grep -q "inet $device_ip/" || return 1
+    [ "$(service_state vendor.membridge_worker)" = running ] || return 1
+    softap_proxy_live "$iface" "$device_ip"
+}
+
+configure_softap_data_plane() {
+    iface=$1
+    device_ip=$2
+    peer_ip=$3
+    softap_diagnostics_phase softap-firewall-install
+    remove_softap_firewall "$iface"
+    install_softap_firewall "$iface" "$device_ip" "$peer_ip" || {
+        softap_diagnostics_failure softap-firewall install-failed
+        return 1
+    }
+    softap_diagnostics_phase softap-runtime-files
+    write_runtime_file "$DATA/softap.interface" "$iface"
+    write_runtime_file "$DATA/softap.address" "$device_ip"
+    write_runtime_file "$SOFTAP_PEER_FILE" "$peer_ip"
+    write_runtime_file "$DATA/softap.runtime" "listen=$device_ip:$PORT
+interface=$iface"
+    publish_overlay_transport "$iface" "$device_ip" "$peer_ip"
+    softap_diagnostics_phase softap-overlay-state-published
+    softap_diagnostics_phase softap-proxy-requested
+    setprop ctl.start vendor.membridge_tls_proxy_softap
+    wait_softap_proxy_ready "$iface" "$device_ip" || {
+        softap_diagnostics_failure softap-proxy listener-or-service-not-ready
+        return 1
+    }
+    softap_diagnostics_phase softap-data-plane-ready
+}
+
+softap_apply() {
+    sleep 1
+    exec >>"$SOFTAP_LOG" 2>&1
+    softap_diagnostics_reset
+    softap_diagnostics_phase softap-apply-start
+    write_runtime_file "$SOFTAP_STATE" starting
+    [ "$(service_state vendor.membridge_worker)" = running ] || start_loopback
+    rollback_softap() {
+        status=$?
+        trap - EXIT HUP INT TERM
+        stop_softap_proxies
+        iface=$(cat "$DATA/softap.interface" 2>/dev/null || true)
+        remove_softap_firewall "$iface"
+        rm -f "$DATA/softap.interface" "$DATA/softap.address" \
+            "$SOFTAP_PEER_FILE" "$SOFTAP_EXPECTED_PEER_FILE" "$DATA/softap.runtime"
+        remove_overlay_transport
+        rm -f "$SOFTAP_HOST_COMMIT"
+        write_runtime_file "$SOFTAP_STATE" stopped
+        softap_diagnostics_note rollback.state stopped
+        exit "$status"
+    }
+    trap rollback_softap EXIT HUP INT TERM
+    prepare_softap_host_commit
+    softap_diagnostics_phase softap-interface-discovery
+    iface=$(detect_softap_interface) || die "SoftAP AP interface discovery failed"
+    softap_diagnostics_phase softap-address-discovery
+    device_ip=$(detect_softap_address "$iface") ||
+        die "SoftAP AP address discovery failed"
+    softap_diagnostics_phase softap-peer-discovery
+    peer_ip=$(detect_softap_peer "$iface" "$device_ip") ||
+        die "SoftAP peer discovery failed"
+    configure_softap_data_plane "$iface" "$device_ip" "$peer_ip" ||
+        die "SoftAP data plane did not become ready"
+    write_runtime_file "$SOFTAP_STATE" awaiting-host
+    softap_diagnostics_phase awaiting-host-commit
+    wait_softap_host_commit || {
+        softap_diagnostics_failure host-commit-timeout authenticated-softap-session-not-observed
+        die "SoftAP Host commit was not observed"
+    }
+    write_runtime_file "$SOFTAP_STATE" ready
+    softap_diagnostics_phase host-commit-authenticated
+    softap_diagnostics_phase softap-ready
+    trap - EXIT HUP INT TERM
+    echo "membridge-product: SoftAP ready on $iface at $device_ip peer $peer_ip"
+}
+
+softap_down() {
+    exec >>"$SOFTAP_LOG" 2>&1
+    softap_diagnostics_phase softap-teardown-start
+    write_runtime_file "$SOFTAP_STATE" stopping
+    iface=$(cat "$DATA/softap.interface" 2>/dev/null || true)
+    stop_softap_proxies
+    remove_softap_firewall "$iface"
+    rm -f "$DATA/softap.interface" "$DATA/softap.address" \
+        "$SOFTAP_PEER_FILE" "$SOFTAP_EXPECTED_PEER_FILE" "$DATA/softap.runtime"
+    # Removing the overlay transport state makes the DFM overlay
+    # watchdog fail closed; it never keeps a
+    # stale SoftAP bind/peer after teardown.
+    remove_overlay_transport
+    rm -f "$SOFTAP_HOST_COMMIT"
+    # SoftAP teardown stops only project-owned SoftAP services/firewall
+    # state. It never disables the Android hotspot, alters its address,
+    # alters tethering/NAT, or touches USB.
+    write_runtime_file "$SOFTAP_STATE" stopped
+    softap_diagnostics_phase softap-teardown-complete
+    echo "membridge-product: SoftAP stopped"
+}
+
+softap_state_fresh() {
+    [ -r "$SOFTAP_STATE" ] || return 1
+    modified=$(stat -c %Y "$SOFTAP_STATE" 2>/dev/null || true)
+    now=$(date +%s 2>/dev/null || true)
+    case "$modified:$now" in
+        *[!0-9:]*|:*) return 1 ;;
+    esac
+    [ "$now" -ge "$modified" ] || return 1
+    [ $((now - modified)) -lt 30 ]
+}
+
+softap_watchdog() {
+    while :; do
+        state=$(cat "$SOFTAP_STATE" 2>/dev/null || true)
+        case "$state" in
+            starting|awaiting-host)
+                # Pending setup is not committed until an authenticated
+                # Host reaches the SoftAP proxy. The watchdog never
+                # interferes with a live or fresh setup run.
+                if [ "$(service_state "$SOFTAP_SETUP_SERVICE")" = running ] ||
+                        softap_state_fresh; then
+                    sleep 3
+                    continue
+                fi
+                write_runtime_file "$SOFTAP_STATE" stopping
+                softap_diagnostics_note watchdog.recovery uncommitted-host
+                setprop ctl.start "$SOFTAP_TEARDOWN_SERVICE"
+                sleep 3
+                continue
+                ;;
+            ready|stale) ;;
+            *)
+                sleep 3
+                continue
+                ;;
+        esac
+        # Hotspot absent: clean stale project state. The watchdog never
+        # enables the hotspot.
+        if ! detect_softap_interface >/dev/null 2>&1; then
+            softap_diagnostics_note watchdog.recovery hotspot-absent
+            setprop ctl.start "$SOFTAP_TEARDOWN_SERVICE"
+            sleep 3
+            continue
+        fi
+        if [ "$(service_state "$SOFTAP_SETUP_SERVICE")" != running ] &&
+                ! softap_data_plane_live; then
+            softap_diagnostics_note watchdog.recovery reconcile
+            # The recorded transport is no longer live; invalidate the
+            # overlay state before re-setup so the DFM overlay watchdog
+            # fails closed instead of keeping stale SoftAP values.
+            remove_overlay_transport
+            write_runtime_file "$SOFTAP_STATE" stale
+            setprop ctl.start "$SOFTAP_SETUP_SERVICE"
+        fi
+        sleep 3
+    done
+}
+
+softap_boot_reconcile() {
+    # Boot reconcile cleans stale project-owned SoftAP state when the
+    # hotspot is absent. It never starts the hotspot.
+    if detect_softap_interface >/dev/null 2>&1; then
+        return 0
+    fi
+    iface=$(cat "$DATA/softap.interface" 2>/dev/null || true)
+    stop_softap_proxies
+    remove_softap_firewall "$iface"
+    rm -f "$DATA/softap.interface" "$DATA/softap.address" \
+        "$SOFTAP_PEER_FILE" "$SOFTAP_EXPECTED_PEER_FILE" "$DATA/softap.runtime"
+    remove_overlay_transport
+    rm -f "$SOFTAP_HOST_COMMIT"
+    if [ -f "$SOFTAP_STATE" ]; then
+        write_runtime_file "$SOFTAP_STATE" stopped
+    fi
+}
+
+softap_up() {
+    [ "${1:-}" = --confirm-softap ] || die "softap-up requires --confirm-softap"
+    [ "$(service_state "$SOFTAP_SETUP_SERVICE")" != running ] ||
+        die "SoftAP setup is already running"
+    if [ "$(cat "$SOFTAP_STATE" 2>/dev/null || true)" = ready ]; then
+        softap_data_plane_live && die "SoftAP is already ready"
+        write_runtime_file "$SOFTAP_STATE" stale
+    fi
+    [ ! -f "$CREDENTIAL_REVOKED" ] || die "Host credentials are revoked"
+    [ ! -f "$CREDENTIAL_PENDING" ] || die "credential transaction is not committed"
+    : >"$SOFTAP_LOG"
+    chmod 0600 "$SOFTAP_LOG"
+    chown 0:0 "$SOFTAP_LOG"
+    chcon u:object_r:vendor_membridge_data_file:s0 "$SOFTAP_LOG"
+    write_runtime_file "$SOFTAP_STATE" requested
+    setprop ctl.start "$SOFTAP_SETUP_SERVICE"
+    echo "membridge-product: SoftAP setup requested"
+}
+
+softap_down_request() {
+    [ "${1:-}" = --project-only ] ||
+        die "softap-down-request requires --project-only"
+    [ "$(service_state "$SOFTAP_TEARDOWN_SERVICE")" != running ] ||
+        die "SoftAP teardown is already running"
+    write_runtime_file "$SOFTAP_STATE" stopping
+    softap_diagnostics_phase teardown-requested
+    setprop ctl.start "$SOFTAP_TEARDOWN_SERVICE"
+    echo "membridge-product: SoftAP teardown requested"
+}
+
+softap_diagnostics() {
+    [ -r "$SOFTAP_DIAGNOSTICS" ] && cat "$SOFTAP_DIAGNOSTICS"
+}
+
+status() {
+    echo "usb=$(getprop sys.usb.config) selinux=$(getenforce)"
+    for service in vendor.membridge_worker vendor.membridge_tls_proxy vendor.membridge_tls_proxy_softap \
+        "$SOFTAP_SETUP_SERVICE" "$SOFTAP_TEARDOWN_SERVICE" "$SOFTAP_WATCHDOG_SERVICE" \
+        "$LAN_SETUP_SERVICE" "$LAN_TEARDOWN_SERVICE" "$LAN_WATCHDOG_SERVICE"; do
+        echo "$service=$(service_state "$service")"
+    done
+    [ -r "$SOFTAP_STATE" ] && echo "softap.state=$(cat "$SOFTAP_STATE")"
+    [ -r "$LAN_STATE" ] && echo "lan.state=$(cat "$LAN_STATE")"
+    [ -r "$LAN_INTERFACE" ] && echo "lan.interface=$(cat "$LAN_INTERFACE")"
+    [ -r "$LAN_ADDRESS" ] && echo "lan.address=$(cat "$LAN_ADDRESS")"
+    [ -r "$LAN_PEER" ] && echo "lan.peer=$(cat "$LAN_PEER")"
+    [ -r "$DATA/softap.interface" ] && echo "softap.interface=$(cat "$DATA/softap.interface")"
+    [ -r "$DATA/softap.address" ] && echo "softap.address=$(cat "$DATA/softap.address")"
+    if [ -r "$OVERLAY_TRANSPORT" ]; then while IFS= read -r line; do echo "overlay.transport.$line"; done <"$OVERLAY_TRANSPORT"; fi
+    if [ -r "$SOFTAP_DIAGNOSTICS" ]; then while IFS= read -r line; do echo "softap.diagnostic.$line"; done <"$SOFTAP_DIAGNOSTICS"; fi
+    credentials_status
+    ps -AZ | grep -E 'membridge_(worker|gateway|tls_proxy)' || true
+    ls -lZ /dev/mem_rw /dev/socket/membridge_v2 2>/dev/null || true
+    [ -r "$DATA/hwbp.node" ] && ls -lZ "/dev/$(cat "$DATA/hwbp.node")"
+    ss -ltnp 2>/dev/null | grep ":$PORT " || true
+}
+
+hwbp_selftest() {
+    name=${1:-system_worker}
+
+    [ "$(service_state vendor.membridge_worker)" != running ] ||
+        die "worker owns the unified HWBP device; stop MemBridge before offline selftest"
+    exec "$BIN/hwbp_client" --name "$name" selftest
+}
+
+require_root
+command=${1:-status}
+shift || true
+case "$command" in
+    status) status ;; start) start_loopback ;; stop) stop_proxies; setprop ctl.stop vendor.membridge_worker ;;
+    hwbp-selftest) hwbp_selftest "${1:-}" ;; softap-up) softap_up "${1:-}" ;; softap-apply) softap_apply ;; softap-boot-reconcile) softap_boot_reconcile ;; softap-watchdog) softap_watchdog ;;
+    softap-down-request) softap_down_request "${1:-}" ;; softap-down) softap_down ;; softap-diagnostics) softap_diagnostics ;;
+    lan-up) lan_up "$@" ;; lan-apply-config) lan_apply_config ;; lan-boot-reconcile) lan_boot_reconcile ;; lan-watchdog) lan_watchdog ;; lan-down-request) lan_down_request ;; lan-down) lan_down ;;
+    credentials-apply) credentials_apply "${1:-}" "${2:-}" ;; credentials-commit) credentials_commit "${1:-}" ;; credentials-rollback) credentials_rollback ;; credentials-revoke) credentials_revoke ;; credentials-status) credentials_status ;;
+    *) die "usage: $0 {status|start|stop|hwbp-selftest [NAME]|softap-up --confirm-softap|softap-apply|softap-boot-reconcile|softap-watchdog|softap-down-request --project-only|softap-down|softap-diagnostics|lan-up IFACE DEVICE_IP PEER_IP|lan-apply-config|lan-boot-reconcile|lan-watchdog|lan-down-request|lan-down|credentials-apply DIR GENERATION|credentials-commit GENERATION|credentials-rollback|credentials-revoke|credentials-status}" ;;
+esac

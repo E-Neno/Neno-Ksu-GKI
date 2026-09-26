@@ -1,0 +1,80 @@
+on post-fs-data
+    mkdir /data/vendor/membridge 0700 root root
+    mkdir /data/vendor/membridge/tls 0700 root root
+
+service vendor.membridge_worker /data/vendor/membridge/bin/membridge_worker
+    class late_start
+    user root
+    group root
+    capabilities KILL SETGID SETUID SETPCAP SYS_PTRACE
+    socket membridge_v2 stream 0600 2919 2919 u:object_r:vendor_membridge_socket:s0
+    disabled
+    oneshot
+
+service vendor.membridge_tls_proxy /data/vendor/membridge/bin/membridge_tls_proxy --listen 127.0.0.1:27443 --client-ca /data/vendor/membridge/tls/ca-cert.pem --cert /data/vendor/membridge/tls/server-cert.pem --key /data/vendor/membridge/tls/server-key.pem --client-allowlist /data/vendor/membridge/tls/client-allowlist.txt --max-connections 1
+    class late_start
+    user root
+    group root
+    capabilities SETGID SETUID
+    disabled
+    oneshot
+
+service vendor.membridge_tls_proxy_softap /data/vendor/membridge/bin/membridge_tls_proxy --listen-runtime /data/vendor/membridge/softap.runtime --peer-ip-file /data/vendor/membridge/softap.peer --softap-commit-file /data/vendor/membridge/softap.host-commit --client-ca /data/vendor/membridge/tls/ca-cert.pem --cert /data/vendor/membridge/tls/server-cert.pem --key /data/vendor/membridge/tls/server-key.pem --client-allowlist /data/vendor/membridge/tls/client-allowlist.txt --max-connections 1
+    class late_start
+    user root
+    group root
+    capabilities SETGID SETUID NET_RAW
+    disabled
+    oneshot
+
+service vendor.membridge_softap_setup /data/vendor/membridge/bin/membridge-productctl softap-apply
+    class late_start
+    user root
+    group root
+    capabilities NET_ADMIN NET_RAW
+    seclabel u:r:ksu:s0
+    disabled
+    oneshot
+
+service vendor.membridge_softap_teardown /data/vendor/membridge/bin/membridge-productctl softap-down
+    class late_start
+    user root
+    group root
+    capabilities NET_ADMIN NET_RAW
+    seclabel u:r:ksu:s0
+    disabled
+    oneshot
+
+service vendor.membridge_softap_watchdog /data/vendor/membridge/bin/membridge-productctl softap-watchdog
+    class late_start
+    user root
+    group root
+    capabilities NET_ADMIN NET_RAW
+    seclabel u:r:ksu:s0
+    disabled
+
+service vendor.membridge_lan_setup /data/vendor/membridge/bin/membridge-productctl lan-apply-config
+    class late_start
+    user root
+    group root
+    capabilities NET_ADMIN NET_RAW
+    seclabel u:r:ksu:s0
+    disabled
+    oneshot
+
+service vendor.membridge_lan_teardown /data/vendor/membridge/bin/membridge-productctl lan-down
+    class late_start
+    user root
+    group root
+    capabilities NET_ADMIN NET_RAW
+    seclabel u:r:ksu:s0
+    disabled
+    oneshot
+
+service vendor.membridge_lan_watchdog /data/vendor/membridge/bin/membridge-productctl lan-watchdog
+    class late_start
+    user root
+    group root
+    capabilities NET_ADMIN NET_RAW
+    seclabel u:r:ksu:s0
+    disabled

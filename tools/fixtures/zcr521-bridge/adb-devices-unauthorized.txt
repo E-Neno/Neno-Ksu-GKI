@@ -1,0 +1,2 @@
+List of devices attached
+479dd1a7        unauthorized transport_id:1

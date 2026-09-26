@@ -1,0 +1,21 @@
+config ANDROID_HWBP
+	bool "Android task hardware-breakpoint capture driver"
+	depends on ARM64 && PERF_EVENTS && HAVE_HW_BREAKPOINT
+	help
+	  Build a root-only misc device with a randomized six-letter name.
+	  The driver uses the Linux perf hardware-breakpoint framework to
+	  attach execute or data breakpoints to an exact userspace thread and
+	  records the ARM64 exception-frame registers in a preallocated ring
+	  buffer.
+
+	  This option is intentionally bool. The perf registration interfaces
+	  are not a stable Android GKI vendor-module KMI surface.
+
+config ANDROID_HWBP_MEM_READ
+	bool "Read-only batch memory access through Android HWBP"
+	depends on ANDROID_HWBP
+	help
+	  Add the session-gated ABI v2 batch memory reader to the randomized
+	  HWBP misc device. The interface is read-only, accepts at most 128
+	  items of 256 bytes each, and does not expose the legacy mem_rw write
+	  or single-read operations.

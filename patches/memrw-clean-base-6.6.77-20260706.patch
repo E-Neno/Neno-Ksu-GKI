@@ -1,0 +1,247 @@
+diff --git a/home/hxie7/code/miro-sukisu/android15-6.6-2025-03-clean-workspace/common/drivers/Kconfig b/home/hxie7/code/miro-sukisu/android15-6.6-2025-03-clean-memrw-build/common/drivers/Kconfig
+index efb66e2..0b137d9 100644
+--- a/home/hxie7/code/miro-sukisu/android15-6.6-2025-03-clean-workspace/common/drivers/Kconfig
++++ b/home/hxie7/code/miro-sukisu/android15-6.6-2025-03-clean-memrw-build/common/drivers/Kconfig
+@@ -243,4 +243,6 @@ source "drivers/hte/Kconfig"
+ 
+ source "drivers/cdx/Kconfig"
+ 
++source "drivers/mem_rw/Kconfig"
++
+ endmenu
+diff --git a/home/hxie7/code/miro-sukisu/android15-6.6-2025-03-clean-workspace/common/drivers/Makefile b/home/hxie7/code/miro-sukisu/android15-6.6-2025-03-clean-memrw-build/common/drivers/Makefile
+index 1bec781..37a0bad 100644
+--- a/home/hxie7/code/miro-sukisu/android15-6.6-2025-03-clean-workspace/common/drivers/Makefile
++++ b/home/hxie7/code/miro-sukisu/android15-6.6-2025-03-clean-memrw-build/common/drivers/Makefile
+@@ -199,3 +199,5 @@ obj-$(CONFIG_DRM_ACCEL)		+= accel/
+ obj-$(CONFIG_CDX_BUS)		+= cdx/
+ 
+ obj-$(CONFIG_S390)		+= s390/
++
++obj-$(CONFIG_MEM_RW)		+= mem_rw/
+diff --git a/home/hxie7/code/miro-sukisu/android15-6.6-2025-03-clean-memrw-build/common/drivers/mem_rw/Kconfig b/home/hxie7/code/miro-sukisu/android15-6.6-2025-03-clean-memrw-build/common/drivers/mem_rw/Kconfig
+new file mode 100644
+index 0000000..7c54081
+--- /dev/null
++++ b/home/hxie7/code/miro-sukisu/android15-6.6-2025-03-clean-memrw-build/common/drivers/mem_rw/Kconfig
+@@ -0,0 +1,7 @@
++config MEM_RW
++	bool "Process memory read/write helper"
++	depends on 64BIT && MMU
++	help
++	  Build a misc device that can read and write another process's
++	  virtual memory through get_task_mm() and access_remote_vm().
++	  The device node is /dev/mem_rw.
+diff --git a/home/hxie7/code/miro-sukisu/android15-6.6-2025-03-clean-memrw-build/common/drivers/mem_rw/Makefile b/home/hxie7/code/miro-sukisu/android15-6.6-2025-03-clean-memrw-build/common/drivers/mem_rw/Makefile
+new file mode 100644
+index 0000000..a61bccd
+--- /dev/null
++++ b/home/hxie7/code/miro-sukisu/android15-6.6-2025-03-clean-memrw-build/common/drivers/mem_rw/Makefile
+@@ -0,0 +1 @@
++obj-$(CONFIG_MEM_RW) += mem_rw.o
+diff --git a/home/hxie7/code/miro-sukisu/android15-6.6-2025-03-clean-memrw-build/common/drivers/mem_rw/mem_rw.c b/home/hxie7/code/miro-sukisu/android15-6.6-2025-03-clean-memrw-build/common/drivers/mem_rw/mem_rw.c
+new file mode 100755
+index 0000000..1b8c05a
+--- /dev/null
++++ b/home/hxie7/code/miro-sukisu/android15-6.6-2025-03-clean-memrw-build/common/drivers/mem_rw/mem_rw.c
+@@ -0,0 +1,166 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * mem_rw: read/write another process's virtual memory through a misc device.
++ */
++
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/fs.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/overflow.h>
++#include <linux/sched.h>
++#include <linux/sched/mm.h>
++#include <linux/uaccess.h>
++#include <linux/slab.h>
++
++#include "mem_rw_ioctl.h"
++
++#define CHUNK_SIZE  (64 * 1024)
++#define MAX_SIZE    (16 * 1024 * 1024)
++
++static int do_remote_rw(struct mem_rw_req *req, bool write)
++{
++	struct task_struct *task;
++	struct mm_struct *mm;
++	char *kbuf;
++	char __user *user_buf;
++	unsigned long remote_addr;
++	size_t remaining;
++	size_t buf_size;
++	u64 end_addr;
++	u64 end_buf;
++	int ret = 0;
++
++	if (req->pid <= 0)
++		return -EINVAL;
++	if (req->size == 0)
++		return 0;
++	if (req->size > MAX_SIZE)
++		return -EINVAL;
++	if (check_add_overflow(req->addr, req->size, &end_addr) ||
++	    check_add_overflow(req->buf, req->size, &end_buf))
++		return -EOVERFLOW;
++
++	task = find_get_task_by_vpid(req->pid);
++	if (!task)
++		return -ESRCH;
++
++	mm = get_task_mm(task);
++	put_task_struct(task);
++	if (!mm)
++		return -EINVAL;
++
++	buf_size = min_t(size_t, (size_t)req->size, CHUNK_SIZE);
++	kbuf = kvmalloc(buf_size, GFP_KERNEL);
++	if (!kbuf) {
++		mmput(mm);
++		return -ENOMEM;
++	}
++
++	remaining   = req->size;
++	remote_addr = (unsigned long)req->addr;
++	user_buf    = (char __user *)(uintptr_t)req->buf;
++
++	while (remaining) {
++		size_t chunk = min_t(size_t, remaining, buf_size);
++		int nr;
++
++		if (write) {
++			if (copy_from_user(kbuf, user_buf, chunk)) {
++				ret = -EFAULT;
++				break;
++			}
++			nr = access_remote_vm(mm, remote_addr, kbuf, chunk,
++					      FOLL_WRITE);
++		} else {
++			nr = access_remote_vm(mm, remote_addr, kbuf, chunk, 0);
++			if (nr > 0 && copy_to_user(user_buf, kbuf, nr)) {
++				ret = -EFAULT;
++				break;
++			}
++		}
++
++		if (nr <= 0) {
++			if (remaining == req->size)
++				ret = -EIO;
++			break;
++		}
++
++		remote_addr += nr;
++		user_buf    += nr;
++		remaining   -= nr;
++
++		if ((unsigned long)nr < chunk)
++			break;
++	}
++
++	kvfree(kbuf);
++	mmput(mm);
++
++	if (ret)
++		return ret;
++	return (int)(req->size - remaining);
++}
++
++static long mem_rw_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
++{
++	struct mem_rw_req req;
++
++	if (!capable(CAP_SYS_PTRACE))
++		return -EPERM;
++
++	if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
++		return -EFAULT;
++
++	switch (cmd) {
++	case MEM_RW_READ:
++		return do_remote_rw(&req, 0);
++	case MEM_RW_WRITE:
++		return do_remote_rw(&req, 1);
++	default:
++		return -ENOTTY;
++	}
++}
++
++static const struct file_operations mem_rw_fops = {
++	.owner          = THIS_MODULE,
++	.unlocked_ioctl = mem_rw_ioctl,
++	.compat_ioctl   = mem_rw_ioctl,
++	.llseek         = no_llseek,
++};
++
++static struct miscdevice mem_rw_misc = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name  = MEM_RW_DEV_NAME,
++	.fops  = &mem_rw_fops,
++	.mode  = 0600,
++};
++
++static int __init mem_rw_init(void)
++{
++	int ret;
++
++	ret = misc_register(&mem_rw_misc);
++	if (ret) {
++		pr_err("mem_rw: misc_register failed: %d\n", ret);
++		return ret;
++	}
++	pr_info("mem_rw: /dev/%s ready\n", MEM_RW_DEV_NAME);
++	return 0;
++}
++
++static void __exit mem_rw_exit(void)
++{
++	misc_deregister(&mem_rw_misc);
++	pr_info("mem_rw: unloaded\n");
++}
++
++module_init(mem_rw_init);
++module_exit(mem_rw_exit);
++
++MODULE_LICENSE("GPL");
++MODULE_AUTHOR("demo");
++MODULE_DESCRIPTION("Read/write remote process memory");
++MODULE_VERSION("0.5");
+diff --git a/home/hxie7/code/miro-sukisu/android15-6.6-2025-03-clean-memrw-build/common/drivers/mem_rw/mem_rw_ioctl.h b/home/hxie7/code/miro-sukisu/android15-6.6-2025-03-clean-memrw-build/common/drivers/mem_rw/mem_rw_ioctl.h
+new file mode 100755
+index 0000000..3a158e1
+--- /dev/null
++++ b/home/hxie7/code/miro-sukisu/android15-6.6-2025-03-clean-memrw-build/common/drivers/mem_rw/mem_rw_ioctl.h
+@@ -0,0 +1,20 @@
++#ifndef MEM_RW_IOCTL_H
++#define MEM_RW_IOCTL_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++struct mem_rw_req {
++	__s32   pid;      /* target process pid */
++	__u64   addr;     /* remote virtual address in target */
++	__u64   size;     /* bytes to read/write */
++	__u64   buf;      /* user-space buffer in caller (__user *) */
++};
++
++#define MEM_RW_MAGIC   'M'
++#define MEM_RW_READ    _IOWR(MEM_RW_MAGIC, 1, struct mem_rw_req)
++#define MEM_RW_WRITE   _IOWR(MEM_RW_MAGIC, 2, struct mem_rw_req)
++
++#define MEM_RW_DEV_NAME  "mem_rw"
++
++#endif
+diff --git a/home/hxie7/code/miro-sukisu/android15-6.6-2025-03-clean-memrw-build/common/memrw_defconfig b/home/hxie7/code/miro-sukisu/android15-6.6-2025-03-clean-memrw-build/common/memrw_defconfig
+new file mode 100755
+index 0000000..a676a42
+--- /dev/null
++++ b/home/hxie7/code/miro-sukisu/android15-6.6-2025-03-clean-memrw-build/common/memrw_defconfig
+@@ -0,0 +1,2 @@
++# Memory read/write driver
++CONFIG_MEM_RW=y

@@ -1,0 +1,2 @@
+List of devices attached
+479dd1a7        device product:test_model model:test_device device:test transport_id:1

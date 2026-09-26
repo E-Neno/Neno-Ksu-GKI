@@ -1,0 +1,11 @@
+{
+  "schema": "dfm.transport/1",
+  "mode": "softap",
+  "softap": {
+    "ssid": "REDMI K80 Pro"
+  },
+  "ports": {
+    "membridge": 27443,
+    "overlay": 27078
+  }
+}

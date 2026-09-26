@@ -1,0 +1,2283 @@
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 68aee8dbad5940f11558bbbda5baaad3d059ba39..eaaf4c0b3e17fe87a80e7b6fe9f160f7c6d2e3a9 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -596,4 +596,6 @@ source "drivers/misc/cardreader/Kconfig"
+ source "drivers/misc/uacce/Kconfig"
+ source "drivers/misc/pvpanic/Kconfig"
+ source "drivers/misc/mchp_pci1xxxx/Kconfig"
++source "drivers/misc/hwbp/Kconfig"
++
+ endmenu
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index 1c8873fd750c8d0936788644314a3740f2655c89..c137564b78612cad32d5911d24a177dc4a21dd31 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -69,3 +69,5 @@ obj-$(CONFIG_TPS6594_ESM)	+= tps6594-esm.o
+ obj-$(CONFIG_TPS6594_PFSM)	+= tps6594-pfsm.o
+ obj-$(CONFIG_UID_SYS_STATS)	+= uid_sys_stats.o
+ obj-$(CONFIG_PKVM_SMC_FILTER)  += pkvm-smc/
++
++obj-$(CONFIG_ANDROID_HWBP)	+= hwbp/
+diff --git a/drivers/misc/hwbp/Kconfig b/drivers/misc/hwbp/Kconfig
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e4381088de1cc46758aac597304bebac12e6ae1
+--- /dev/null
++++ b/drivers/misc/hwbp/Kconfig
+@@ -0,0 +1,21 @@
++config ANDROID_HWBP
++	bool "Android task hardware-breakpoint capture driver"
++	depends on ARM64 && PERF_EVENTS && HAVE_HW_BREAKPOINT
++	help
++	  Build a root-only misc device with a randomized six-letter name.
++	  The driver uses the Linux perf hardware-breakpoint framework to
++	  attach execute or data breakpoints to an exact userspace thread and
++	  records the ARM64 exception-frame registers in a preallocated ring
++	  buffer.
++
++	  This option is intentionally bool. The perf registration interfaces
++	  are not a stable Android GKI vendor-module KMI surface.
++
++config ANDROID_HWBP_MEM_READ
++	bool "Read-only batch memory access through Android HWBP"
++	depends on ANDROID_HWBP
++	help
++	  Add the session-gated ABI v2 batch memory reader to the randomized
++	  HWBP misc device. The interface is read-only, accepts at most 128
++	  items of 256 bytes each, and does not expose the legacy mem_rw write
++	  or single-read operations.
+diff --git a/drivers/misc/hwbp/Makefile b/drivers/misc/hwbp/Makefile
+new file mode 100644
+index 0000000000000000000000000000000000000000..7c41a7d77218cbb656841d7724b43691199a4cf5
+--- /dev/null
++++ b/drivers/misc/hwbp/Makefile
+@@ -0,0 +1 @@
++obj-$(CONFIG_ANDROID_HWBP) += hwbp.o
+diff --git a/drivers/misc/hwbp/hwbp.c b/drivers/misc/hwbp/hwbp.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..61bb6756aa743f1409a5e4230073627dd57d41c6
+--- /dev/null
++++ b/drivers/misc/hwbp/hwbp.c
+@@ -0,0 +1,1896 @@
++// SPDX-License-Identifier: GPL-2.0
++/* ARM64 task hardware-breakpoint capture driver for Android GKI 6.6. */
++
++#include <linux/atomic.h>
++#include <linux/build_bug.h>
++#include <linux/capability.h>
++#include <linux/cn_proc.h>
++#include <linux/dcache.h>
++#include <linux/err.h>
++#include <linux/fs.h>
++#include <linux/hw_breakpoint.h>
++#include <linux/jiffies.h>
++#include <linux/kernel.h>
++#include <linux/ktime.h>
++#include <linux/limits.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/overflow.h>
++#include <linux/perf_event.h>
++#include <linux/poll.h>
++#include <linux/ptrace.h>
++#include <linux/random.h>
++#include <linux/sched.h>
++#include <linux/sched/mm.h>
++#include <linux/sched/signal.h>
++#include <linux/slab.h>
++#include <linux/smp.h>
++#include <linux/spinlock.h>
++#include <linux/time_namespace.h>
++#include <linux/timekeeping.h>
++#include <linux/uaccess.h>
++#include <linux/workqueue.h>
++
++#include <asm/hw_breakpoint.h>
++#include <asm/ptrace.h>
++
++#include "hwbp_uapi.h"
++
++#define HWBP_MAX_BREAKPOINTS  HWBP_V2_MAX_BREAKPOINTS
++#define HWBP_MAX_TARGETS      HWBP_V2_MAX_TARGETS
++#define HWBP_HIT_CAPACITY     HWBP_V2_HIT_CAPACITY
++#define HWBP_DEVICE_NAME_LEN  6U
++#define HWBP_DEVICE_NAME_PREFIX "zx"
++#define HWBP_DEVICE_NAME_PREFIX_LEN 2U
++#define HWBP_NAME_ATTEMPTS    32U
++#define HWBP_REGISTER_ATTEMPTS 32U
++
++/* Kept local so the versioned breakpoint UAPI remains unchanged. */
++#define HWBP_OP_RENAME_PROCESS 0x808U
++
++static const char hwbp_device_alphabet[] = "abcdefghijklmnopqrstuvwxyz";
++
++static const char *const hwbp_reserved_device_names[] = {
++	"ashmem",
++	"binder",
++	"cpuctl",
++	"device",
++	"mapper",
++	"random",
++	"rfkill",
++	"socket",
++	"system",
++	"uinput",
++	"vendor",
++};
++
++static char hwbp_device_name[HWBP_DEVICE_NAME_LEN + 1];
++
++struct hwbp_slot {
++	struct perf_event *event;
++	struct task_struct *task;
++	struct hwbp_hit *hits;
++	struct hwbp_file_ctx *ctx;
++	/* Serializes exception-context writers with ioctl readers. */
++	spinlock_t hit_lock;
++	u64 next_sequence;
++	u64 oldest_sequence;
++	u64 dropped;
++	u64 addr;
++	u64 target_id;
++	u32 id;
++	u32 type;
++	u32 len;
++	pid_t tid;
++	bool used;
++};
++
++struct hwbp_target {
++	struct task_struct *task;
++	u64 id;
++	u64 starttime;
++	pid_t pid;
++	bool used;
++};
++
++struct hwbp_file_ctx {
++	/* Serializes breakpoint lifecycle and userspace hit retrieval. */
++	struct mutex lock;
++	struct delayed_work session_expiry_work;
++	wait_queue_head_t hit_wait;
++	atomic64_t hit_generation;
++	atomic64_t poll_generation;
++	struct hwbp_target targets[HWBP_MAX_TARGETS];
++	struct hwbp_slot slots[HWBP_MAX_BREAKPOINTS];
++	u64 session_id;
++	u64 session_expires_at_boottime_ns;
++	u64 next_target_id;
++	u32 next_id;
++	bool session_active;
++	bool session_expired;
++};
++
++static atomic_t hwbp_opened = ATOMIC_INIT(0);
++static atomic64_t hwbp_next_session_id = ATOMIC64_INIT(0);
++
++static_assert(sizeof(struct hwbp_registers) == 288);
++static_assert(sizeof(struct hwbp_hit) == 352);
++static_assert(sizeof(struct hwbp_config) == 32);
++static_assert(sizeof(struct hwbp_control) == 16);
++static_assert(sizeof(struct hwbp_get_hits) == 64);
++static_assert(sizeof(struct hwbp_v2_query) == 80);
++static_assert(sizeof(struct hwbp_v2_session) == 48);
++static_assert(sizeof(struct hwbp_v2_target) == 64);
++static_assert(sizeof(struct hwbp_v2_process_record) == 32);
++static_assert(sizeof(struct hwbp_v2_process_query) == 64);
++static_assert(sizeof(struct hwbp_v2_map_record) == 96);
++static_assert(sizeof(struct hwbp_v2_map_query) == 72);
++static_assert(sizeof(struct hwbp_v2_bp_config) == 56);
++static_assert(sizeof(struct hwbp_v2_bp_control) == 40);
++static_assert(sizeof(struct hwbp_v2_get_hits) == 88);
++static_assert(sizeof(struct hwbp_v2_mem_item) == 16);
++static_assert(sizeof(struct hwbp_v2_mem_batch) == 72);
++
++static bool hwbp_device_name_reserved(const char *name)
++{
++	size_t index;
++
++	for (index = 0; index < ARRAY_SIZE(hwbp_reserved_device_names);
++	     index++) {
++		if (!strcmp(name, hwbp_reserved_device_names[index]))
++			return true;
++	}
++	return false;
++}
++
++static int hwbp_generate_device_name(void)
++{
++	u32 attempt;
++
++	for (attempt = 0; attempt < HWBP_NAME_ATTEMPTS; attempt++) {
++		u32 index;
++
++		memcpy(hwbp_device_name, HWBP_DEVICE_NAME_PREFIX,
++		       HWBP_DEVICE_NAME_PREFIX_LEN);
++		for (index = HWBP_DEVICE_NAME_PREFIX_LEN;
++		     index < HWBP_DEVICE_NAME_LEN; index++) {
++			u32 random_index;
++
++			random_index = get_random_u32_below(sizeof(hwbp_device_alphabet) - 1);
++			hwbp_device_name[index] =
++				hwbp_device_alphabet[random_index];
++		}
++		hwbp_device_name[HWBP_DEVICE_NAME_LEN] = '\0';
++		if (!hwbp_device_name_reserved(hwbp_device_name))
++			return 0;
++	}
++	return -EAGAIN;
++}
++
++static void hwbp_capture_hit(struct perf_event *event,
++			     struct perf_sample_data *data,
++			     struct pt_regs *regs)
++{
++	struct hwbp_slot *slot = event->overflow_handler_context;
++	struct hwbp_hit *hit;
++	unsigned long irq_flags;
++	u64 trigger_addr;
++	u64 sequence;
++	u32 index;
++
++	(void)data;
++	if (!slot || !slot->hits || !regs || !user_mode(regs))
++		return;
++
++	/*
++	 * ARM64 only performs its automatic single-step dance for the default
++	 * perf overflow handler. A custom capture callback must disarm the event
++	 * before returning or the same instruction can trap repeatedly.
++	 */
++	perf_event_disable_local(event);
++
++	trigger_addr = counter_arch_bp(event)->trigger;
++	if (!trigger_addr)
++		trigger_addr = event->attr.bp_addr;
++
++	spin_lock_irqsave(&slot->hit_lock, irq_flags);
++	sequence = ++slot->next_sequence;
++	if (!slot->oldest_sequence)
++		slot->oldest_sequence = sequence;
++	if (sequence - slot->oldest_sequence >= HWBP_HIT_CAPACITY) {
++		slot->oldest_sequence++;
++		slot->dropped++;
++	}
++
++	index = (u32)((sequence - 1) % HWBP_HIT_CAPACITY);
++	hit = &slot->hits[index];
++	hit->version = HWBP_ABI_VERSION;
++	hit->breakpoint_id = slot->id;
++	hit->sequence = sequence;
++	hit->timestamp_ns = ktime_get_mono_fast_ns();
++	hit->configured_addr = slot->addr;
++	hit->trigger_addr = trigger_addr;
++	hit->tgid = task_tgid_nr(current);
++	hit->tid = task_pid_nr(current);
++	hit->cpu = raw_smp_processor_id();
++	hit->type = slot->type;
++	hit->len = slot->len;
++	hit->flags = HWBP_HIT_F_USER_MODE | HWBP_HIT_F_AUTO_DISABLED;
++	memcpy(hit->registers.regs, regs->regs,
++	       sizeof(hit->registers.regs));
++	hit->registers.sp = regs->sp;
++	hit->registers.pc = regs->pc;
++	hit->registers.pstate = regs->pstate;
++	hit->registers.orig_x0 = regs->orig_x0;
++	hit->registers.syscallno = regs->syscallno;
++	hit->registers.reserved = 0;
++	spin_unlock_irqrestore(&slot->hit_lock, irq_flags);
++	atomic64_inc(&slot->ctx->hit_generation);
++	wake_up_interruptible_poll(&slot->ctx->hit_wait,
++				   EPOLLIN | EPOLLRDNORM);
++}
++
++static bool hwbp_type_valid(u32 type)
++{
++	return type == HWBP_TYPE_R || type == HWBP_TYPE_W ||
++	       type == HWBP_TYPE_RW || type == HWBP_TYPE_X;
++}
++
++static int hwbp_validate_breakpoint(pid_t tid, u32 type, u64 addr, u32 len)
++{
++	u64 end;
++
++	if (tid <= 0 || !addr || !hwbp_type_valid(type))
++		return -EINVAL;
++	if (len != HW_BREAKPOINT_LEN_1 && len != HW_BREAKPOINT_LEN_2 &&
++	    len != HW_BREAKPOINT_LEN_4 && len != HW_BREAKPOINT_LEN_8)
++		return -EINVAL;
++	if (type == HWBP_TYPE_X) {
++		if (len != HW_BREAKPOINT_LEN_4 ||
++		    (addr & (HW_BREAKPOINT_LEN_4 - 1)))
++			return -EINVAL;
++	} else if ((addr & (HW_BREAKPOINT_LEN_8 - 1)) + len >
++		   HW_BREAKPOINT_LEN_8) {
++		return -EINVAL;
++	}
++	if (check_add_overflow(addr, (u64)len, &end))
++		return -EOVERFLOW;
++
++	return 0;
++}
++
++static struct hwbp_slot *hwbp_find_slot(struct hwbp_file_ctx *ctx, u32 id)
++{
++	u32 i;
++
++	for (i = 0; i < HWBP_MAX_BREAKPOINTS; i++) {
++		if (ctx->slots[i].used && ctx->slots[i].id == id)
++			return &ctx->slots[i];
++	}
++	return NULL;
++}
++
++static struct hwbp_slot *hwbp_find_free_slot(struct hwbp_file_ctx *ctx)
++{
++	u32 i;
++
++	for (i = 0; i < HWBP_MAX_BREAKPOINTS; i++) {
++		if (!ctx->slots[i].used)
++			return &ctx->slots[i];
++	}
++	return NULL;
++}
++
++static u32 hwbp_allocate_id(struct hwbp_file_ctx *ctx)
++{
++	u32 attempts;
++
++	for (attempts = 0; attempts < U32_MAX; attempts++) {
++		u32 id = ++ctx->next_id;
++
++		if (!id)
++			continue;
++		if (!hwbp_find_slot(ctx, id))
++			return id;
++	}
++	return 0;
++}
++
++static struct hwbp_target *hwbp_find_target(struct hwbp_file_ctx *ctx,
++					     u64 id)
++{
++	u32 i;
++
++	for (i = 0; i < HWBP_MAX_TARGETS; i++) {
++		if (ctx->targets[i].used && ctx->targets[i].id == id)
++			return &ctx->targets[i];
++	}
++	return NULL;
++}
++
++static struct hwbp_target *hwbp_find_free_target(struct hwbp_file_ctx *ctx)
++{
++	u32 i;
++
++	for (i = 0; i < HWBP_MAX_TARGETS; i++) {
++		if (!ctx->targets[i].used)
++			return &ctx->targets[i];
++	}
++	return NULL;
++}
++
++static u64 hwbp_allocate_target_id(struct hwbp_file_ctx *ctx)
++{
++	u32 attempts;
++
++	for (attempts = 0; attempts < U32_MAX; attempts++) {
++		u64 id = ++ctx->next_target_id;
++
++		if (!id)
++			continue;
++		if (!hwbp_find_target(ctx, id))
++			return id;
++	}
++	return 0;
++}
++
++static void hwbp_destroy_slot(struct hwbp_slot *slot)
++{
++	if (!slot->used)
++		return;
++	if (slot->event) {
++		perf_event_disable(slot->event);
++		unregister_hw_breakpoint(slot->event);
++	}
++	if (slot->task)
++		put_task_struct(slot->task);
++	kvfree(slot->hits);
++	memset(slot, 0, sizeof(*slot));
++}
++
++static void hwbp_destroy_target(struct hwbp_target *target)
++{
++	if (!target->used)
++		return;
++	if (target->task)
++		put_task_struct(target->task);
++	memset(target, 0, sizeof(*target));
++}
++
++static void hwbp_clear_locked(struct hwbp_file_ctx *ctx)
++{
++	u32 i;
++
++	for (i = 0; i < HWBP_MAX_BREAKPOINTS; i++)
++		hwbp_destroy_slot(&ctx->slots[i]);
++}
++
++static void hwbp_clear_target_breakpoints_locked(struct hwbp_file_ctx *ctx,
++						  u64 target_id)
++{
++	u32 i;
++
++	for (i = 0; i < HWBP_MAX_BREAKPOINTS; i++) {
++		if (ctx->slots[i].used && ctx->slots[i].target_id == target_id)
++			hwbp_destroy_slot(&ctx->slots[i]);
++	}
++}
++
++static void hwbp_clear_targets_locked(struct hwbp_file_ctx *ctx)
++{
++	u32 i;
++
++	for (i = 0; i < HWBP_MAX_TARGETS; i++)
++		hwbp_destroy_target(&ctx->targets[i]);
++}
++
++static void hwbp_session_clear_locked(struct hwbp_file_ctx *ctx,
++				      bool expired)
++{
++	ctx->session_id = 0;
++	ctx->session_expires_at_boottime_ns = 0;
++	ctx->session_active = false;
++	ctx->session_expired = expired;
++	hwbp_clear_locked(ctx);
++	hwbp_clear_targets_locked(ctx);
++	atomic64_inc(&ctx->hit_generation);
++	wake_up_interruptible_poll(&ctx->hit_wait, EPOLLERR);
++}
++
++static void hwbp_session_expire_locked(struct hwbp_file_ctx *ctx, u64 now)
++{
++	if (ctx->session_active &&
++	    now >= ctx->session_expires_at_boottime_ns)
++		hwbp_session_clear_locked(ctx, true);
++}
++
++static int hwbp_session_check_locked(struct hwbp_file_ctx *ctx,
++				     u64 session_id)
++{
++	hwbp_session_expire_locked(ctx, ktime_get_boottime_ns());
++	if (!ctx->session_active)
++		return ctx->session_expired ? -EKEYEXPIRED : -EACCES;
++	if (!session_id)
++		return -EINVAL;
++	if (session_id != ctx->session_id)
++		return -ESTALE;
++	return 0;
++}
++
++static int hwbp_session_check(struct hwbp_file_ctx *ctx, u64 session_id)
++{
++	int ret;
++
++	mutex_lock(&ctx->lock);
++	ret = hwbp_session_check_locked(ctx, session_id);
++	mutex_unlock(&ctx->lock);
++	return ret;
++}
++
++static u64 hwbp_new_session_id(void)
++{
++	u64 id;
++
++	id = (u64)atomic64_inc_return(&hwbp_next_session_id);
++	if (!id)
++		id = (u64)atomic64_inc_return(&hwbp_next_session_id);
++	return id;
++}
++
++static unsigned long hwbp_session_delay_jiffies(u64 expires_at, u64 now)
++{
++	u64 remaining;
++	unsigned long delay;
++
++	if (expires_at <= now)
++		return 1;
++	remaining = expires_at - now;
++	delay = nsecs_to_jiffies(remaining);
++	return delay ? delay : 1;
++}
++
++static void hwbp_session_expiry_work(struct work_struct *work)
++{
++	struct hwbp_file_ctx *ctx;
++	unsigned long delay = 0;
++	u64 now;
++
++	ctx = container_of(to_delayed_work(work), struct hwbp_file_ctx,
++			   session_expiry_work);
++	mutex_lock(&ctx->lock);
++	now = ktime_get_boottime_ns();
++	hwbp_session_expire_locked(ctx, now);
++	if (ctx->session_active)
++		delay = hwbp_session_delay_jiffies(
++			ctx->session_expires_at_boottime_ns, now);
++	mutex_unlock(&ctx->lock);
++
++	if (delay)
++		schedule_delayed_work(&ctx->session_expiry_work, delay);
++}
++
++static int hwbp_session_request_from_user(struct hwbp_v2_session *request,
++					  void __user *argp)
++{
++	if (copy_from_user(request, argp, sizeof(*request)))
++		return -EFAULT;
++	if (request->version != HWBP_V2_ABI_VERSION)
++		return -EPROTONOSUPPORT;
++	if (request->expires_at_boottime_ns || request->flags ||
++	    request->reserved[0] || request->reserved[1])
++		return -EINVAL;
++	return 0;
++}
++
++static int hwbp_normalize_lease(u32 *lease_ms)
++{
++	if (!*lease_ms)
++		*lease_ms = HWBP_V2_SESSION_DEFAULT_LEASE_MS;
++	if (*lease_ms < HWBP_V2_SESSION_MIN_LEASE_MS ||
++	    *lease_ms > HWBP_V2_SESSION_MAX_LEASE_MS)
++		return -ERANGE;
++	return 0;
++}
++
++static long hwbp_v2_session_begin(struct hwbp_file_ctx *ctx,
++				  void __user *argp)
++{
++	struct hwbp_v2_session request;
++	u64 now;
++	int ret;
++
++	ret = hwbp_session_request_from_user(&request, argp);
++	if (ret)
++		return ret;
++	if (request.session_id)
++		return -EINVAL;
++	ret = hwbp_normalize_lease(&request.lease_ms);
++	if (ret)
++		return ret;
++
++	mutex_lock(&ctx->lock);
++	now = ktime_get_boottime_ns();
++	hwbp_session_expire_locked(ctx, now);
++	if (ctx->session_active) {
++		ret = -EALREADY;
++		goto out_unlock;
++	}
++
++	/* A new broker session always starts from an empty breakpoint set. */
++	hwbp_clear_locked(ctx);
++	ctx->session_id = hwbp_new_session_id();
++	ctx->session_expires_at_boottime_ns =
++		now + (u64)request.lease_ms * NSEC_PER_MSEC;
++	ctx->session_active = true;
++	ctx->session_expired = false;
++	request.session_id = ctx->session_id;
++	request.expires_at_boottime_ns =
++		ctx->session_expires_at_boottime_ns;
++	if (copy_to_user(argp, &request, sizeof(request))) {
++		hwbp_session_clear_locked(ctx, false);
++		ret = -EFAULT;
++	} else {
++		ret = 0;
++	}
++
++out_unlock:
++	mutex_unlock(&ctx->lock);
++	if (!ret)
++		mod_delayed_work(system_wq, &ctx->session_expiry_work,
++				 msecs_to_jiffies(request.lease_ms));
++	return ret;
++}
++
++static long hwbp_v2_session_renew(struct hwbp_file_ctx *ctx,
++				  void __user *argp)
++{
++	struct hwbp_v2_session request;
++	u64 previous_expiry;
++	u64 now;
++	int ret;
++
++	ret = hwbp_session_request_from_user(&request, argp);
++	if (ret)
++		return ret;
++	if (!request.session_id)
++		return -EINVAL;
++	ret = hwbp_normalize_lease(&request.lease_ms);
++	if (ret)
++		return ret;
++
++	mutex_lock(&ctx->lock);
++	ret = hwbp_session_check_locked(ctx, request.session_id);
++	if (ret)
++		goto out_unlock;
++	now = ktime_get_boottime_ns();
++	previous_expiry = ctx->session_expires_at_boottime_ns;
++	ctx->session_expires_at_boottime_ns =
++		now + (u64)request.lease_ms * NSEC_PER_MSEC;
++	request.expires_at_boottime_ns =
++		ctx->session_expires_at_boottime_ns;
++	if (copy_to_user(argp, &request, sizeof(request))) {
++		ctx->session_expires_at_boottime_ns = previous_expiry;
++		ret = -EFAULT;
++	} else {
++		ret = 0;
++	}
++
++out_unlock:
++	mutex_unlock(&ctx->lock);
++	if (!ret)
++		mod_delayed_work(system_wq, &ctx->session_expiry_work,
++				 msecs_to_jiffies(request.lease_ms));
++	return ret;
++}
++
++static long hwbp_v2_session_revoke(struct hwbp_file_ctx *ctx,
++				   void __user *argp)
++{
++	struct hwbp_v2_session request;
++	int ret;
++
++	ret = hwbp_session_request_from_user(&request, argp);
++	if (ret)
++		return ret;
++	if (!request.session_id || request.lease_ms)
++		return -EINVAL;
++
++	mutex_lock(&ctx->lock);
++	ret = hwbp_session_check_locked(ctx, request.session_id);
++	if (!ret)
++		hwbp_session_clear_locked(ctx, false);
++	mutex_unlock(&ctx->lock);
++	return ret;
++}
++
++static bool hwbp_task_is_live(struct task_struct *task)
++{
++	struct mm_struct *mm;
++
++	if (!pid_alive(task) ||
++	    (READ_ONCE(task->flags) & PF_EXITING) ||
++	    READ_ONCE(task->exit_state))
++		return false;
++	mm = get_task_mm(task);
++	if (!mm)
++		return false;
++	mmput(mm);
++	return true;
++}
++
++static int hwbp_get_target_task(pid_t tid, struct task_struct **out_task)
++{
++	struct task_struct *task;
++
++	task = find_get_task_by_vpid(tid);
++	if (!task)
++		return -ESRCH;
++	if (!hwbp_task_is_live(task)) {
++		put_task_struct(task);
++		return -ESRCH;
++	}
++	if (!ptrace_may_access(task, PTRACE_MODE_ATTACH_REALCREDS)) {
++		put_task_struct(task);
++		return -EACCES;
++	}
++	*out_task = task;
++	return 0;
++}
++
++static u64 hwbp_task_starttime(const struct task_struct *task)
++{
++	return nsec_to_clock_t(
++		timens_add_boottime_ns(READ_ONCE(task->start_boottime)));
++}
++
++static int hwbp_target_validate_locked(struct hwbp_target *target,
++					pid_t pid, u64 expected_starttime)
++{
++	u64 starttime;
++
++	if (!target || !target->used || !target->task)
++		return -ENOENT;
++	if (pid != target->pid ||
++	    (expected_starttime && expected_starttime != target->starttime))
++		return -ESTALE;
++	if (!hwbp_task_is_live(target->task) ||
++	    !thread_group_leader(target->task))
++		return -ESTALE;
++	starttime = hwbp_task_starttime(target->task);
++	if (!starttime || starttime != target->starttime)
++		return -ESTALE;
++	if (!ptrace_may_access(target->task, PTRACE_MODE_ATTACH_REALCREDS))
++		return -EACCES;
++	return 0;
++}
++
++static int hwbp_target_check(struct hwbp_file_ctx *ctx, u64 session_id,
++			     u64 target_id, pid_t pid)
++{
++	struct hwbp_target *target;
++	int ret;
++
++	if (!target_id)
++		return 0;
++	mutex_lock(&ctx->lock);
++	ret = hwbp_session_check_locked(ctx, session_id);
++	if (ret)
++		goto out_unlock;
++	target = hwbp_find_target(ctx, target_id);
++	ret = hwbp_target_validate_locked(target, pid, 0);
++out_unlock:
++	mutex_unlock(&ctx->lock);
++	return ret;
++}
++
++static int hwbp_target_request_from_user(struct hwbp_v2_target *request,
++					 void __user *argp, bool open)
++{
++	if (copy_from_user(request, argp, sizeof(*request)))
++		return -EFAULT;
++	if (request->version != HWBP_V2_ABI_VERSION)
++		return -EPROTONOSUPPORT;
++	if (request->pid <= 0 || !request->session_id || request->starttime ||
++	    request->flags || request->reserved0 || request->reserved[0] ||
++	    request->reserved[1] || (open ? request->target_id != 0 :
++				       request->target_id == 0))
++		return -EINVAL;
++	return 0;
++}
++
++static long hwbp_v2_target_open(struct hwbp_file_ctx *ctx, void __user *argp)
++{
++	struct hwbp_v2_target request;
++	struct hwbp_target *target;
++	struct task_struct *task = NULL;
++	u64 starttime;
++	u64 id;
++	u32 i;
++	long ret;
++
++	ret = hwbp_target_request_from_user(&request, argp, true);
++	if (ret)
++		return ret;
++	ret = hwbp_session_check(ctx, request.session_id);
++	if (ret)
++		return ret;
++	ret = hwbp_get_target_task(request.pid, &task);
++	if (ret)
++		return ret;
++	if (!thread_group_leader(task)) {
++		ret = -EINVAL;
++		goto out_task;
++	}
++	starttime = hwbp_task_starttime(task);
++	if (!starttime) {
++		ret = -EIO;
++		goto out_task;
++	}
++	if (request.expected_starttime &&
++	    request.expected_starttime != starttime) {
++		ret = -ESTALE;
++		goto out_task;
++	}
++
++	mutex_lock(&ctx->lock);
++	ret = hwbp_session_check_locked(ctx, request.session_id);
++	if (ret)
++		goto out_unlock;
++	if (!hwbp_task_is_live(task)) {
++		ret = -ESRCH;
++		goto out_unlock;
++	}
++	if (!ptrace_may_access(task, PTRACE_MODE_ATTACH_REALCREDS)) {
++		ret = -EACCES;
++		goto out_unlock;
++	}
++	for (i = 0; i < HWBP_MAX_TARGETS; i++) {
++		if (ctx->targets[i].used && ctx->targets[i].pid == request.pid &&
++		    ctx->targets[i].starttime == starttime) {
++			ret = -EEXIST;
++			goto out_unlock;
++		}
++	}
++	target = hwbp_find_free_target(ctx);
++	if (!target) {
++		ret = -ENOSPC;
++		goto out_unlock;
++	}
++	id = hwbp_allocate_target_id(ctx);
++	if (!id) {
++		ret = -ENOSPC;
++		goto out_unlock;
++	}
++	target->task = task;
++	target->id = id;
++	target->starttime = starttime;
++	target->pid = request.pid;
++	target->used = true;
++	task = NULL;
++	request.target_id = id;
++	request.starttime = starttime;
++	if (copy_to_user(argp, &request, sizeof(request))) {
++		hwbp_destroy_target(target);
++		ret = -EFAULT;
++	} else {
++		ret = 0;
++	}
++
++out_unlock:
++	mutex_unlock(&ctx->lock);
++out_task:
++	if (task)
++		put_task_struct(task);
++	return ret;
++}
++
++static long hwbp_v2_target_validate(struct hwbp_file_ctx *ctx,
++					void __user *argp)
++{
++	struct hwbp_v2_target request;
++	struct hwbp_target *target;
++	long ret;
++
++	ret = hwbp_target_request_from_user(&request, argp, false);
++	if (ret)
++		return ret;
++	mutex_lock(&ctx->lock);
++	ret = hwbp_session_check_locked(ctx, request.session_id);
++	if (ret)
++		goto out_unlock;
++	target = hwbp_find_target(ctx, request.target_id);
++	ret = hwbp_target_validate_locked(target, request.pid,
++					  request.expected_starttime);
++	if (ret)
++		goto out_unlock;
++	request.starttime = target->starttime;
++	if (copy_to_user(argp, &request, sizeof(request)))
++		ret = -EFAULT;
++out_unlock:
++	mutex_unlock(&ctx->lock);
++	return ret;
++}
++
++static long hwbp_v2_target_close(struct hwbp_file_ctx *ctx,
++				     void __user *argp)
++{
++	struct hwbp_v2_target request;
++	struct hwbp_target *target;
++	long ret;
++
++	ret = hwbp_target_request_from_user(&request, argp, false);
++	if (ret)
++		return ret;
++	mutex_lock(&ctx->lock);
++	ret = hwbp_session_check_locked(ctx, request.session_id);
++	if (ret)
++		goto out_unlock;
++	target = hwbp_find_target(ctx, request.target_id);
++	if (!target) {
++		ret = -ENOENT;
++		goto out_unlock;
++	}
++	if (target->pid != request.pid ||
++	    (request.expected_starttime &&
++	     request.expected_starttime != target->starttime)) {
++		ret = -ESTALE;
++		goto out_unlock;
++	}
++	hwbp_clear_target_breakpoints_locked(ctx, target->id);
++	hwbp_destroy_target(target);
++	ret = 0;
++out_unlock:
++	mutex_unlock(&ctx->lock);
++	return ret;
++}
++
++static bool hwbp_process_name_valid(const char name[HWBP_V2_PROCESS_NAME_MAX])
++{
++	size_t length;
++	size_t index;
++
++	length = strnlen(name, HWBP_V2_PROCESS_NAME_MAX);
++	if (!length || length == HWBP_V2_PROCESS_NAME_MAX)
++		return false;
++	for (index = length + 1; index < HWBP_V2_PROCESS_NAME_MAX; index++) {
++		if (name[index])
++			return false;
++	}
++	return true;
++}
++
++static long hwbp_v2_process_find(struct hwbp_file_ctx *ctx,
++				 void __user *argp)
++{
++	struct hwbp_v2_process_query request;
++	struct hwbp_v2_process_record *records = NULL;
++	struct task_struct *tasks[HWBP_V2_PROCESS_DISCOVER_MAX] = { };
++	struct task_struct *task;
++	u32 candidate_count = 0;
++	u32 count = 0;
++	u32 index;
++	long ret;
++
++	if (copy_from_user(&request, argp, sizeof(request)))
++		return -EFAULT;
++	if (request.version != HWBP_V2_ABI_VERSION)
++		return -EPROTONOSUPPORT;
++	if (!request.session_id || !request.records_ptr || !request.capacity ||
++	    request.capacity > HWBP_V2_PROCESS_DISCOVER_MAX || request.count ||
++	    request.flags || request.reserved[0] || request.reserved[1] ||
++	    !hwbp_process_name_valid(request.comm))
++		return -EINVAL;
++	ret = hwbp_session_check(ctx, request.session_id);
++	if (ret)
++		return ret;
++	records = kcalloc(request.capacity, sizeof(*records), GFP_KERNEL);
++	if (!records)
++		return -ENOMEM;
++
++	/* Pin a bounded candidate set before taking ptrace/mm references. */
++	rcu_read_lock();
++	for_each_process(task) {
++		if (!thread_group_leader(task) ||
++		    strncmp(task->comm, request.comm, HWBP_V2_PROCESS_NAME_MAX))
++			continue;
++		get_task_struct(task);
++		tasks[candidate_count++] = task;
++		if (candidate_count == request.capacity)
++			break;
++	}
++	rcu_read_unlock();
++
++	for (index = 0; index < candidate_count; index++) {
++		task = tasks[index];
++		if (hwbp_task_is_live(task) &&
++		    ptrace_may_access(task, PTRACE_MODE_ATTACH_REALCREDS)) {
++			struct hwbp_v2_process_record *record = &records[count];
++
++			record->pid = task_tgid_nr(task);
++			record->starttime = hwbp_task_starttime(task);
++			get_task_comm(record->comm, task);
++			if (record->pid > 0 && record->starttime &&
++			    !strncmp(record->comm, request.comm,
++				     HWBP_V2_PROCESS_NAME_MAX))
++				count++;
++			else
++				memset(record, 0, sizeof(*record));
++		}
++		put_task_struct(task);
++	}
++	ret = hwbp_session_check(ctx, request.session_id);
++	if (ret)
++		goto out;
++	request.count = count;
++	if (count && copy_to_user(u64_to_user_ptr(request.records_ptr), records,
++				  (size_t)count * sizeof(*records))) {
++		ret = -EFAULT;
++		goto out;
++	}
++	if (copy_to_user(argp, &request, sizeof(request)))
++		ret = -EFAULT;
++	else
++		ret = 0;
++out:
++	memzero_explicit(records,
++			 (size_t)request.capacity * sizeof(*records));
++	kfree(records);
++	return ret;
++}
++
++static int hwbp_get_discovery_mm(struct hwbp_file_ctx *ctx, u64 session_id,
++					 u64 target_id, pid_t *pid,
++					 struct mm_struct **out_mm)
++{
++	struct hwbp_target *target;
++	struct task_struct *task;
++	struct mm_struct *mm;
++	int ret;
++
++	mutex_lock(&ctx->lock);
++	ret = hwbp_session_check_locked(ctx, session_id);
++	if (ret)
++		goto out_unlock;
++	target = hwbp_find_target(ctx, target_id);
++	if (!target) {
++		ret = -ENOENT;
++		goto out_unlock;
++	}
++	ret = hwbp_target_validate_locked(target, target->pid, 0);
++	if (ret)
++		goto out_unlock;
++	task = target->task;
++	get_task_struct(task);
++	*pid = target->pid;
++	mutex_unlock(&ctx->lock);
++	if (!hwbp_task_is_live(task)) {
++		ret = -ESTALE;
++		goto out_task;
++	}
++	mm = get_task_mm(task);
++	if (!mm) {
++		ret = -ESTALE;
++		goto out_task;
++	}
++	*out_mm = mm;
++	ret = 0;
++out_task:
++	put_task_struct(task);
++	return ret;
++out_unlock:
++	mutex_unlock(&ctx->lock);
++	return ret;
++}
++
++static void hwbp_fill_map_record(struct hwbp_v2_map_record *record,
++				 struct vm_area_struct *vma, char *path_buffer)
++{
++	char *path;
++	char *basename;
++	ssize_t length;
++
++	record->start = vma->vm_start;
++	record->end = vma->vm_end;
++	if (vma->vm_flags & VM_READ)
++		record->flags |= HWBP_V2_MAP_F_READ;
++	if (vma->vm_flags & VM_WRITE)
++		record->flags |= HWBP_V2_MAP_F_WRITE;
++	if (vma->vm_flags & VM_EXEC)
++		record->flags |= HWBP_V2_MAP_F_EXEC;
++	if (vma->vm_flags & VM_SHARED)
++		record->flags |= HWBP_V2_MAP_F_SHARED;
++	if (!vma->vm_file)
++		return;
++	record->flags |= HWBP_V2_MAP_F_FILE;
++	record->file_offset = (u64)vma->vm_pgoff << PAGE_SHIFT;
++	path = d_path(&vma->vm_file->f_path, path_buffer, PATH_MAX);
++	if (IS_ERR(path))
++		return;
++	basename = strrchr(path, '/');
++	if (basename)
++		basename++;
++	else
++		basename = path;
++	length = strscpy(record->name, basename, sizeof(record->name));
++	if (length >= 0)
++		record->name_length = (u16)length;
++	else
++		memset(record->name, 0, sizeof(record->name));
++}
++
++static long hwbp_v2_target_maps(struct hwbp_file_ctx *ctx,
++				void __user *argp)
++{
++	struct hwbp_v2_map_query request;
++	struct hwbp_v2_map_record *records = NULL;
++	struct mm_struct *mm = NULL;
++	struct vm_area_struct *vma;
++	struct vma_iterator vmi;
++	char *path_buffer = NULL;
++	pid_t pid = 0;
++	u32 count = 0;
++	long ret;
++
++	if (copy_from_user(&request, argp, sizeof(request)))
++		return -EFAULT;
++	if (request.version != HWBP_V2_ABI_VERSION)
++		return -EPROTONOSUPPORT;
++	if (!request.session_id || !request.target_id || !request.records_ptr ||
++	    !request.capacity || request.capacity > HWBP_V2_MAP_DISCOVER_MAX ||
++	    request.next_after_start || request.count || request.flags ||
++	    request.reserved[0] || request.reserved[1])
++		return -EINVAL;
++	ret = hwbp_session_check(ctx, request.session_id);
++	if (ret)
++		return ret;
++	records = kcalloc(request.capacity, sizeof(*records), GFP_KERNEL);
++	path_buffer = kmalloc(PATH_MAX, GFP_KERNEL);
++	if (!records || !path_buffer) {
++		ret = -ENOMEM;
++		goto out;
++	}
++	ret = hwbp_get_discovery_mm(ctx, request.session_id, request.target_id,
++				    &pid, &mm);
++	if (ret)
++		goto out;
++	mmap_read_lock(mm);
++	vma_iter_init(&vmi, mm, request.after_start);
++	for_each_vma(vmi, vma) {
++		if (vma->vm_start <= request.after_start)
++			continue;
++		if (count == request.capacity) {
++			request.next_after_start = records[count - 1].start;
++			request.flags = HWBP_V2_MAP_RESULT_MORE;
++			break;
++		}
++		hwbp_fill_map_record(&records[count], vma, path_buffer);
++		count++;
++	}
++	mmap_read_unlock(mm);
++	mmput(mm);
++	mm = NULL;
++	ret = hwbp_session_check(ctx, request.session_id);
++	if (ret)
++		goto out;
++	ret = hwbp_target_check(ctx, request.session_id, request.target_id, pid);
++	if (ret)
++		goto out;
++	request.count = count;
++	if (count && copy_to_user(u64_to_user_ptr(request.records_ptr), records,
++				  (size_t)count * sizeof(*records))) {
++		ret = -EFAULT;
++		goto out;
++	}
++	if (copy_to_user(argp, &request, sizeof(request)))
++		ret = -EFAULT;
++	else
++		ret = 0;
++out:
++	if (mm)
++		mmput(mm);
++	if (records) {
++		memzero_explicit(records,
++				 (size_t)request.capacity * sizeof(*records));
++		kfree(records);
++	}
++	kfree(path_buffer);
++	return ret;
++}
++
++static long hwbp_add_common(struct hwbp_file_ctx *ctx, pid_t tid, u32 type,
++			    u64 addr, u32 len, u64 session_id, u64 target_id,
++			    bool session_gated, void *request,
++			    size_t request_size, u32 *request_id,
++			    void __user *argp)
++{
++	struct perf_event_attr attr;
++	struct task_struct *task = NULL;
++	struct hwbp_slot *slot;
++	struct hwbp_hit *hits;
++	struct perf_event *event;
++	u32 id;
++	long ret;
++
++	ret = hwbp_validate_breakpoint(tid, type, addr, len);
++	if (ret)
++		return ret;
++	if (session_gated) {
++		ret = hwbp_session_check(ctx, session_id);
++		if (ret)
++			return ret;
++	}
++	ret = hwbp_get_target_task(tid, &task);
++	if (ret)
++		return ret;
++
++	hits = kvmalloc_array(HWBP_HIT_CAPACITY, sizeof(*hits),
++			      GFP_KERNEL | __GFP_ZERO);
++	if (!hits) {
++		put_task_struct(task);
++		return -ENOMEM;
++	}
++
++	mutex_lock(&ctx->lock);
++	if (session_gated) {
++		ret = hwbp_session_check_locked(ctx, session_id);
++		if (ret)
++			goto out_unlock_free;
++		if (target_id) {
++			struct hwbp_target *target =
++				hwbp_find_target(ctx, target_id);
++
++			ret = hwbp_target_validate_locked(target,
++							 target ? target->pid : 0, 0);
++			if (ret)
++				goto out_unlock_free;
++			if (!same_thread_group(task, target->task)) {
++				ret = -EXDEV;
++				goto out_unlock_free;
++			}
++		}
++	}
++	for (id = 0; id < HWBP_MAX_BREAKPOINTS; id++) {
++		struct hwbp_slot *existing = &ctx->slots[id];
++
++		if (existing->used && existing->tid == tid &&
++		    existing->addr == addr) {
++			ret = -EEXIST;
++			goto out_unlock_free;
++		}
++	}
++	slot = hwbp_find_free_slot(ctx);
++	if (!slot) {
++		ret = -ENOSPC;
++		goto out_unlock_free;
++	}
++	id = hwbp_allocate_id(ctx);
++	if (!id) {
++		ret = -ENOSPC;
++		goto out_unlock_free;
++	}
++
++	memset(slot, 0, sizeof(*slot));
++	spin_lock_init(&slot->hit_lock);
++	slot->hits = hits;
++	slot->task = task;
++	slot->ctx = ctx;
++	slot->id = id;
++	slot->target_id = target_id;
++	slot->tid = tid;
++	slot->addr = addr;
++	slot->type = type;
++	slot->len = len;
++	slot->used = true;
++
++	ptrace_breakpoint_init(&attr);
++	attr.bp_addr = addr;
++	attr.bp_len = len;
++	attr.bp_type = type;
++	attr.disabled = 1;
++	event = register_user_hw_breakpoint(&attr, hwbp_capture_hit, slot, task);
++	if (IS_ERR(event)) {
++		ret = PTR_ERR(event);
++		slot->event = NULL;
++		hwbp_destroy_slot(slot);
++		goto out_unlock;
++	}
++	slot->event = event;
++	*request_id = id;
++	if (copy_to_user(argp, request, request_size)) {
++		ret = -EFAULT;
++		hwbp_destroy_slot(slot);
++		goto out_unlock;
++	}
++	ret = 0;
++	goto out_unlock;
++
++out_unlock_free:
++	kvfree(hits);
++	put_task_struct(task);
++out_unlock:
++	mutex_unlock(&ctx->lock);
++	return ret;
++}
++
++static long hwbp_add(struct hwbp_file_ctx *ctx, void __user *argp)
++{
++	struct hwbp_config config;
++
++	if (copy_from_user(&config, argp, sizeof(config)))
++		return -EFAULT;
++	if (config.version != HWBP_ABI_VERSION)
++		return -EPROTONOSUPPORT;
++	if (config.breakpoint_id || config.flags)
++		return -EINVAL;
++	return hwbp_add_common(ctx, config.tid, config.type, config.addr,
++			       config.len, 0, 0, false, &config, sizeof(config),
++			       &config.breakpoint_id, argp);
++}
++
++static long hwbp_v2_bp_add(struct hwbp_file_ctx *ctx, void __user *argp)
++{
++	struct hwbp_v2_bp_config config;
++
++	if (copy_from_user(&config, argp, sizeof(config)))
++		return -EFAULT;
++	if (config.version != HWBP_V2_ABI_VERSION)
++		return -EPROTONOSUPPORT;
++	if (config.breakpoint_id || !config.session_id || config.flags ||
++	    config.reserved)
++		return -EINVAL;
++	return hwbp_add_common(ctx, config.tid, config.type, config.addr,
++			       config.len, config.session_id, config.target_id, true,
++			       &config,
++			       sizeof(config), &config.breakpoint_id, argp);
++}
++
++static int hwbp_control_from_user(struct hwbp_control *control,
++				  void __user *argp, bool allow_zero_id)
++{
++	if (copy_from_user(control, argp, sizeof(*control)))
++		return -EFAULT;
++	if (control->version != HWBP_ABI_VERSION)
++		return -EPROTONOSUPPORT;
++	if (control->flags || control->reserved ||
++	    (!allow_zero_id && !control->breakpoint_id) ||
++	    (allow_zero_id && control->breakpoint_id))
++		return -EINVAL;
++	return 0;
++}
++
++static long hwbp_set_enabled_common(struct hwbp_file_ctx *ctx, u32 id,
++				    u64 session_id, bool session_gated,
++				    bool enabled)
++{
++	struct hwbp_slot *slot;
++	int ret;
++
++	mutex_lock(&ctx->lock);
++	if (session_gated) {
++		ret = hwbp_session_check_locked(ctx, session_id);
++		if (ret)
++			goto out_unlock;
++	}
++	slot = hwbp_find_slot(ctx, id);
++	if (!slot) {
++		ret = -ENOENT;
++		goto out_unlock;
++	}
++	if (enabled)
++		perf_event_enable(slot->event);
++	else
++		perf_event_disable(slot->event);
++	ret = 0;
++
++out_unlock:
++	mutex_unlock(&ctx->lock);
++	return ret;
++}
++
++static long hwbp_set_enabled(struct hwbp_file_ctx *ctx, void __user *argp,
++			     bool enabled)
++{
++	struct hwbp_control control;
++	int ret;
++
++	ret = hwbp_control_from_user(&control, argp, false);
++	if (ret)
++		return ret;
++	return hwbp_set_enabled_common(ctx, control.breakpoint_id, 0, false,
++				       enabled);
++}
++
++static int hwbp_v2_control_from_user(struct hwbp_v2_bp_control *control,
++				     void __user *argp, bool allow_zero_id)
++{
++	if (copy_from_user(control, argp, sizeof(*control)))
++		return -EFAULT;
++	if (control->version != HWBP_V2_ABI_VERSION)
++		return -EPROTONOSUPPORT;
++	if (!control->session_id || control->flags || control->reserved0 ||
++	    control->reserved[0] || control->reserved[1] ||
++	    (!allow_zero_id && !control->breakpoint_id))
++		return -EINVAL;
++	return 0;
++}
++
++static long hwbp_v2_bp_set_enabled(struct hwbp_file_ctx *ctx,
++				   void __user *argp, bool enabled)
++{
++	struct hwbp_v2_bp_control control;
++	int ret;
++
++	ret = hwbp_v2_control_from_user(&control, argp, false);
++	if (ret)
++		return ret;
++	return hwbp_set_enabled_common(ctx, control.breakpoint_id,
++				       control.session_id, true, enabled);
++}
++
++static long hwbp_clear(struct hwbp_file_ctx *ctx, void __user *argp)
++{
++	struct hwbp_control control;
++	int ret;
++
++	ret = hwbp_control_from_user(&control, argp, true);
++	if (ret)
++		return ret;
++	mutex_lock(&ctx->lock);
++	hwbp_clear_locked(ctx);
++	mutex_unlock(&ctx->lock);
++	return 0;
++}
++
++static long hwbp_v2_bp_clear(struct hwbp_file_ctx *ctx, void __user *argp)
++{
++	struct hwbp_v2_bp_control control;
++	struct hwbp_slot *slot;
++	int ret;
++
++	ret = hwbp_v2_control_from_user(&control, argp, true);
++	if (ret)
++		return ret;
++	mutex_lock(&ctx->lock);
++	ret = hwbp_session_check_locked(ctx, control.session_id);
++	if (ret)
++		goto out_unlock;
++	if (!control.breakpoint_id) {
++		hwbp_clear_locked(ctx);
++	} else {
++		slot = hwbp_find_slot(ctx, control.breakpoint_id);
++		if (!slot) {
++			ret = -ENOENT;
++			goto out_unlock;
++		}
++		hwbp_destroy_slot(slot);
++	}
++	ret = 0;
++
++out_unlock:
++	mutex_unlock(&ctx->lock);
++	return ret;
++}
++
++static long hwbp_rename_process(void __user *argp)
++{
++	char comm[TASK_COMM_LEN] = { 0 };
++
++	/* Match PR_SET_NAME: copy at most TASK_COMM_LEN - 1 and truncate. */
++	if (strncpy_from_user(comm, argp, sizeof(comm) - 1) < 0)
++		return -EFAULT;
++	if (!comm[0])
++		return -EINVAL;
++	set_task_comm(current, comm);
++	proc_comm_connector(current);
++	return 0;
++}
++
++static long hwbp_get_hits_common(struct hwbp_file_ctx *ctx, u32 id,
++				 u64 session_id, bool session_gated,
++				 u64 after_sequence, u64 out_ptr,
++				 u32 capacity, u32 *request_count,
++				 u64 *request_next_sequence,
++				 u64 *request_oldest_sequence,
++				 u64 *request_dropped, void *request,
++				 size_t request_size, void __user *argp)
++{
++	struct hwbp_hit *output;
++	struct hwbp_slot *slot;
++	unsigned long irq_flags;
++	u64 newest;
++	u64 sequence;
++	u32 count = 0;
++	long ret = 0;
++
++	if (session_gated) {
++		ret = hwbp_session_check(ctx, session_id);
++		if (ret)
++			return ret;
++	}
++	output = kcalloc(capacity, sizeof(*output), GFP_KERNEL);
++	if (!output)
++		return -ENOMEM;
++
++	mutex_lock(&ctx->lock);
++	if (session_gated) {
++		ret = hwbp_session_check_locked(ctx, session_id);
++		if (ret)
++			goto out_unlock;
++	}
++	slot = hwbp_find_slot(ctx, id);
++	if (!slot) {
++		ret = -ENOENT;
++		goto out_unlock;
++	}
++
++	spin_lock_irqsave(&slot->hit_lock, irq_flags);
++	newest = slot->next_sequence;
++	*request_oldest_sequence = slot->oldest_sequence;
++	*request_dropped = slot->dropped;
++	sequence = after_sequence;
++	if (sequence < slot->oldest_sequence && slot->oldest_sequence)
++		sequence = slot->oldest_sequence - 1;
++	while (sequence < newest && count < capacity) {
++		struct hwbp_hit *hit;
++
++		sequence++;
++		hit = &slot->hits[(sequence - 1) % HWBP_HIT_CAPACITY];
++		if (hit->sequence != sequence)
++			continue;
++		output[count++] = *hit;
++	}
++	spin_unlock_irqrestore(&slot->hit_lock, irq_flags);
++
++	*request_count = count;
++	*request_next_sequence = count ? output[count - 1].sequence :
++					     after_sequence;
++	if (count && copy_to_user(u64_to_user_ptr(out_ptr), output,
++				  (size_t)count * sizeof(*output))) {
++		ret = -EFAULT;
++		goto out_unlock;
++	}
++	if (copy_to_user(argp, request, request_size))
++		ret = -EFAULT;
++
++out_unlock:
++	mutex_unlock(&ctx->lock);
++	kfree(output);
++	return ret;
++}
++
++static long hwbp_get_hits(struct hwbp_file_ctx *ctx, void __user *argp)
++{
++	struct hwbp_get_hits request;
++
++	if (copy_from_user(&request, argp, sizeof(request)))
++		return -EFAULT;
++	if (request.version != HWBP_ABI_VERSION)
++		return -EPROTONOSUPPORT;
++	if (!request.breakpoint_id || !request.out_ptr || !request.capacity ||
++	    request.capacity > HWBP_MAX_HITS_PER_READ || request.count ||
++	    request.flags || request.reserved || request.next_sequence ||
++	    request.oldest_sequence || request.dropped)
++		return -EINVAL;
++	return hwbp_get_hits_common(
++		ctx, request.breakpoint_id, 0, false, request.after_sequence,
++		request.out_ptr, request.capacity, &request.count,
++		&request.next_sequence, &request.oldest_sequence,
++		&request.dropped, &request, sizeof(request), argp);
++}
++
++static long hwbp_v2_bp_get_hits(struct hwbp_file_ctx *ctx,
++				void __user *argp)
++{
++	struct hwbp_v2_get_hits request;
++
++	if (copy_from_user(&request, argp, sizeof(request)))
++		return -EFAULT;
++	if (request.version != HWBP_V2_ABI_VERSION)
++		return -EPROTONOSUPPORT;
++	if (!request.breakpoint_id || !request.session_id || !request.out_ptr ||
++	    !request.capacity ||
++	    request.capacity > HWBP_V2_MAX_HITS_PER_READ || request.count ||
++	    request.flags || request.reserved0 || request.next_sequence ||
++	    request.oldest_sequence || request.dropped || request.reserved[0] ||
++	    request.reserved[1])
++		return -EINVAL;
++	return hwbp_get_hits_common(
++		ctx, request.breakpoint_id, request.session_id, true,
++		request.after_sequence, request.out_ptr, request.capacity,
++		&request.count, &request.next_sequence,
++		&request.oldest_sequence, &request.dropped, &request,
++		sizeof(request), argp);
++}
++
++static long hwbp_v2_query(void __user *argp)
++{
++	struct hwbp_v2_query query;
++
++	if (copy_from_user(&query, argp, sizeof(query)))
++		return -EFAULT;
++	if (query.version != HWBP_V2_ABI_VERSION)
++		return -EPROTONOSUPPORT;
++	if (query.size != sizeof(query) || query.features ||
++	    query.max_breakpoints || query.hit_capacity ||
++	    query.max_hits_per_read || query.max_batch_items ||
++	    query.max_item_size || query.max_batch_data || query.min_lease_ms ||
++	    query.default_lease_ms || query.max_lease_ms ||
++	    query.hit_record_version || query.flags || query.max_targets ||
++	    query.reserved[0] || query.reserved[1])
++		return -EINVAL;
++
++	query.features = HWBP_V2_BASE_FEATURES;
++	query.features |= HWBP_V2_DISCOVERY_FEATURES;
++	query.max_breakpoints = HWBP_MAX_BREAKPOINTS;
++	query.hit_capacity = HWBP_HIT_CAPACITY;
++	query.max_hits_per_read = HWBP_V2_MAX_HITS_PER_READ;
++#if IS_ENABLED(CONFIG_ANDROID_HWBP_MEM_READ)
++	query.features |= HWBP_V2_MEM_FEATURES;
++	query.max_batch_items = HWBP_V2_MEM_BATCH_MAX;
++	query.max_item_size = HWBP_V2_MEM_ITEM_MAX;
++	query.max_batch_data = HWBP_V2_MEM_BATCH_DATA_MAX;
++#endif
++	query.min_lease_ms = HWBP_V2_SESSION_MIN_LEASE_MS;
++	query.default_lease_ms = HWBP_V2_SESSION_DEFAULT_LEASE_MS;
++	query.max_lease_ms = HWBP_V2_SESSION_MAX_LEASE_MS;
++	query.hit_record_version = HWBP_ABI_VERSION;
++	query.max_targets = HWBP_MAX_TARGETS;
++	if (copy_to_user(argp, &query, sizeof(query)))
++		return -EFAULT;
++	return 0;
++}
++
++#if IS_ENABLED(CONFIG_ANDROID_HWBP_MEM_READ)
++static int hwbp_get_process_mm(struct hwbp_file_ctx *ctx, u64 session_id,
++			       pid_t pid, u64 target_id,
++			       struct mm_struct **out_mm)
++{
++	struct task_struct *task = NULL;
++	struct mm_struct *mm;
++	int ret = 0;
++
++	if (target_id) {
++		struct hwbp_target *target;
++
++		mutex_lock(&ctx->lock);
++		ret = hwbp_session_check_locked(ctx, session_id);
++		if (ret)
++			goto out_unlock;
++		target = hwbp_find_target(ctx, target_id);
++		ret = hwbp_target_validate_locked(target, pid, 0);
++		if (ret)
++			goto out_unlock;
++		task = target->task;
++		get_task_struct(task);
++out_unlock:
++		mutex_unlock(&ctx->lock);
++		if (ret)
++			return ret;
++	} else {
++		task = find_get_task_by_vpid(pid);
++		if (!task)
++			return -ESRCH;
++	}
++	if (!hwbp_task_is_live(task)) {
++		ret = target_id ? -ESTALE : -ESRCH;
++		goto out_task;
++	}
++	if ((target_id && !thread_group_leader(task)) ||
++	    (!target_id && task_tgid_nr(task) != pid)) {
++		ret = target_id ? -ESTALE : -EINVAL;
++		goto out_task;
++	}
++	if (!ptrace_may_access(task, PTRACE_MODE_ATTACH_REALCREDS)) {
++		ret = -EACCES;
++		goto out_task;
++	}
++	mm = get_task_mm(task);
++	if (!mm) {
++		ret = target_id ? -ESTALE : -EINVAL;
++		goto out_task;
++	}
++	*out_mm = mm;
++
++out_task:
++	put_task_struct(task);
++	return ret;
++}
++
++static int hwbp_validate_mem_items(const struct hwbp_v2_mem_batch *request,
++				   const struct hwbp_v2_mem_item *items,
++				   u32 *data_size)
++{
++	u32 offset = 0;
++	u32 i;
++
++	for (i = 0; i < request->count; i++) {
++		u64 end_addr;
++		u32 end_offset;
++
++		if (!items[i].addr || !items[i].size ||
++		    items[i].size > HWBP_V2_MEM_ITEM_MAX)
++			return -EMSGSIZE;
++		/* Canonical packed offsets prevent overlaps and ambiguous output. */
++		if (items[i].data_offset != offset)
++			return -EINVAL;
++		if (check_add_overflow(items[i].addr, (u64)items[i].size,
++				       &end_addr) ||
++		    check_add_overflow(offset, items[i].size, &end_offset))
++			return -EOVERFLOW;
++		if (end_offset > request->data_capacity)
++			return -ENOSPC;
++		offset = end_offset;
++	}
++	*data_size = offset;
++	return 0;
++}
++
++static long hwbp_v2_mem_batch_read(struct hwbp_file_ctx *ctx,
++				   void __user *argp)
++{
++	struct hwbp_v2_mem_batch request;
++	struct hwbp_v2_mem_item *items = NULL;
++	struct mm_struct *mm = NULL;
++	u8 *data = NULL;
++	s32 *status = NULL;
++	u32 data_size;
++	u32 i;
++	long ret;
++
++	if (copy_from_user(&request, argp, sizeof(request)))
++		return -EFAULT;
++	if (request.version != HWBP_V2_ABI_VERSION)
++		return -EPROTONOSUPPORT;
++	if (request.pid <= 0 || !request.session_id || !request.items_ptr ||
++	    !request.data_ptr || !request.status_ptr || !request.count ||
++	    request.count > HWBP_V2_MEM_BATCH_MAX || !request.data_capacity ||
++	    request.data_capacity > HWBP_V2_MEM_BATCH_DATA_MAX ||
++	    request.completed || request.flags || request.reserved)
++		return -EINVAL;
++	ret = hwbp_session_check(ctx, request.session_id);
++	if (ret)
++		return ret;
++
++	items = kcalloc(request.count, sizeof(*items), GFP_KERNEL);
++	status = kcalloc(request.count, sizeof(*status), GFP_KERNEL);
++	data = kvzalloc(request.data_capacity, GFP_KERNEL);
++	if (!items || !status || !data) {
++		ret = -ENOMEM;
++		goto out_free;
++	}
++	if (copy_from_user(items, u64_to_user_ptr(request.items_ptr),
++			   (size_t)request.count * sizeof(*items))) {
++		ret = -EFAULT;
++		goto out_free;
++	}
++	ret = hwbp_validate_mem_items(&request, items, &data_size);
++	if (ret)
++		goto out_free;
++	ret = hwbp_session_check(ctx, request.session_id);
++	if (ret)
++		goto out_free;
++	ret = hwbp_get_process_mm(ctx, request.session_id, request.pid,
++				  request.target_id, &mm);
++	if (ret)
++		goto out_free;
++
++	for (i = 0; i < request.count; i++) {
++		int nr;
++
++		ret = hwbp_session_check(ctx, request.session_id);
++		if (ret)
++			goto out_mm;
++		nr = access_remote_vm(mm, (unsigned long)items[i].addr,
++				      data + items[i].data_offset, items[i].size,
++				      0);
++		status[i] = nr > 0 ? nr : -EIO;
++		request.completed++;
++	}
++	mmput(mm);
++	mm = NULL;
++	ret = hwbp_session_check(ctx, request.session_id);
++	if (ret)
++		goto out_free;
++	ret = hwbp_target_check(ctx, request.session_id, request.target_id,
++				request.pid);
++	if (ret)
++		goto out_free;
++
++	if (data_size &&
++	    copy_to_user(u64_to_user_ptr(request.data_ptr), data, data_size)) {
++		ret = -EFAULT;
++		goto out_free;
++	}
++	if (copy_to_user(u64_to_user_ptr(request.status_ptr), status,
++			 (size_t)request.count * sizeof(*status)) ||
++	    copy_to_user(argp, &request, sizeof(request))) {
++		ret = -EFAULT;
++		goto out_free;
++	}
++	ret = 0;
++
++out_mm:
++	if (mm)
++		mmput(mm);
++out_free:
++	kvfree(data);
++	kfree(status);
++	kfree(items);
++	return ret;
++}
++#endif
++
++static long hwbp_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct hwbp_file_ctx *ctx = file->private_data;
++	void __user *argp = (void __user *)arg;
++
++	if (!ctx)
++		return -EIO;
++	if (!capable(CAP_SYS_PTRACE))
++		return -EPERM;
++
++	switch (cmd) {
++	case HWBP_V2_QUERY:
++		return hwbp_v2_query(argp);
++	case HWBP_V2_SESSION_BEGIN:
++		return hwbp_v2_session_begin(ctx, argp);
++	case HWBP_V2_SESSION_RENEW:
++		return hwbp_v2_session_renew(ctx, argp);
++	case HWBP_V2_SESSION_REVOKE:
++		return hwbp_v2_session_revoke(ctx, argp);
++	case HWBP_V2_TARGET_OPEN:
++		return hwbp_v2_target_open(ctx, argp);
++	case HWBP_V2_TARGET_VALIDATE:
++		return hwbp_v2_target_validate(ctx, argp);
++	case HWBP_V2_TARGET_CLOSE:
++		return hwbp_v2_target_close(ctx, argp);
++	case HWBP_V2_PROCESS_FIND:
++		return hwbp_v2_process_find(ctx, argp);
++	case HWBP_V2_TARGET_MAPS:
++		return hwbp_v2_target_maps(ctx, argp);
++#if IS_ENABLED(CONFIG_ANDROID_HWBP_MEM_READ)
++	case HWBP_V2_MEM_BATCH_READ:
++		return hwbp_v2_mem_batch_read(ctx, argp);
++#endif
++	case HWBP_V2_BP_ADD:
++		return hwbp_v2_bp_add(ctx, argp);
++	case HWBP_V2_BP_ENABLE:
++		return hwbp_v2_bp_set_enabled(ctx, argp, true);
++	case HWBP_V2_BP_DISABLE:
++		return hwbp_v2_bp_set_enabled(ctx, argp, false);
++	case HWBP_V2_BP_CLEAR:
++		return hwbp_v2_bp_clear(ctx, argp);
++	case HWBP_V2_BP_GET_HITS:
++		return hwbp_v2_bp_get_hits(ctx, argp);
++	case HWBP_OP_ADD:
++		return hwbp_add(ctx, argp);
++	case HWBP_OP_GET_HITS:
++		return hwbp_get_hits(ctx, argp);
++	case HWBP_OP_ENABLE:
++		return hwbp_set_enabled(ctx, argp, true);
++	case HWBP_OP_CLEAR:
++		return hwbp_clear(ctx, argp);
++	case HWBP_OP_RENAME_PROCESS:
++		return hwbp_rename_process(argp);
++	case HWBP_OP_DISABLE:
++		return hwbp_set_enabled(ctx, argp, false);
++	default:
++		return -ENOTTY;
++	}
++}
++
++static int hwbp_open(struct inode *inode, struct file *file)
++{
++	struct hwbp_file_ctx *ctx;
++	int ret;
++
++	if (!capable(CAP_SYS_PTRACE))
++		return -EPERM;
++	if (atomic_cmpxchg(&hwbp_opened, 0, 1))
++		return -EBUSY;
++	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
++	if (!ctx) {
++		atomic_set(&hwbp_opened, 0);
++		return -ENOMEM;
++	}
++	mutex_init(&ctx->lock);
++	INIT_DELAYED_WORK(&ctx->session_expiry_work,
++			  hwbp_session_expiry_work);
++	init_waitqueue_head(&ctx->hit_wait);
++	atomic64_set(&ctx->hit_generation, 0);
++	atomic64_set(&ctx->poll_generation, 0);
++	file->private_data = ctx;
++	ret = nonseekable_open(inode, file);
++	if (ret) {
++		file->private_data = NULL;
++		kfree(ctx);
++		atomic_set(&hwbp_opened, 0);
++	}
++	return ret;
++}
++
++static int hwbp_release(struct inode *inode, struct file *file)
++{
++	struct hwbp_file_ctx *ctx = file->private_data;
++
++	(void)inode;
++	if (!ctx)
++		return 0;
++	cancel_delayed_work_sync(&ctx->session_expiry_work);
++	mutex_lock(&ctx->lock);
++	hwbp_session_clear_locked(ctx, false);
++	mutex_unlock(&ctx->lock);
++	file->private_data = NULL;
++	kfree_sensitive(ctx);
++	atomic_set(&hwbp_opened, 0);
++	return 0;
++}
++
++static __poll_t hwbp_poll(struct file *file, poll_table *wait)
++{
++	struct hwbp_file_ctx *ctx = file->private_data;
++	u64 generation;
++	u64 previous;
++
++	if (!ctx)
++		return EPOLLERR;
++	poll_wait(file, &ctx->hit_wait, wait);
++	generation = (u64)atomic64_read(&ctx->hit_generation);
++	previous = (u64)atomic64_xchg(&ctx->poll_generation, generation);
++	if (generation != previous)
++		return EPOLLIN | EPOLLRDNORM;
++	return 0;
++}
++
++static const struct file_operations hwbp_fops = {
++	.owner = THIS_MODULE,
++	.open = hwbp_open,
++	.release = hwbp_release,
++	.unlocked_ioctl = hwbp_ioctl,
++	.compat_ioctl = hwbp_ioctl,
++	.poll = hwbp_poll,
++	.llseek = no_llseek,
++};
++
++static struct miscdevice hwbp_misc_device = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = hwbp_device_name,
++	.fops = &hwbp_fops,
++	.mode = 0600,
++};
++
++static int __init hwbp_init(void)
++{
++	u32 attempt;
++	int ret = -EAGAIN;
++
++	for (attempt = 0; attempt < HWBP_REGISTER_ATTEMPTS; attempt++) {
++		ret = hwbp_generate_device_name();
++		if (ret)
++			break;
++		ret = misc_register(&hwbp_misc_device);
++		if (!ret)
++			return 0;
++		if (ret != -EEXIST)
++			break;
++	}
++
++	pr_err("hwbp: randomized misc device registration failed: %d\n", ret);
++	return ret;
++}
++
++static void __exit hwbp_exit(void)
++{
++	misc_deregister(&hwbp_misc_device);
++}
++
++module_init(hwbp_init);
++module_exit(hwbp_exit);
++
++MODULE_LICENSE("GPL");
++MODULE_AUTHOR("Neno-Ksu-GKI");
++MODULE_DESCRIPTION("ARM64 hardware-breakpoint and read-only memory broker");
++MODULE_VERSION("2.0");
+diff --git a/drivers/misc/hwbp/hwbp_uapi.h b/drivers/misc/hwbp/hwbp_uapi.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..5a71d5026fbda11805d10b42a1ee88f7c58c279d
+--- /dev/null
++++ b/drivers/misc/hwbp/hwbp_uapi.h
+@@ -0,0 +1,311 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef HWBP_UAPI_H
++#define HWBP_UAPI_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++#define HWBP_ABI_VERSION        1U
++#define HWBP_DEVICE_NAME        "hwbp"
++#define HWBP_DEVICE_PATH        "/dev/hwbp"
++#define HWBP_MAX_HITS_PER_READ  64U
++
++/*
++ * ABI v2 keeps the raw v1 breakpoint operations below intact and adds a
++ * formally encoded, session-gated interface for the long-running broker.
++ * Memory access is deliberately read-only.
++ */
++#define HWBP_V2_ABI_VERSION             2U
++#define HWBP_V2_IOC_MAGIC               'H'
++#define HWBP_V2_MAX_TARGETS             16U
++#define HWBP_V2_MAX_BREAKPOINTS         16U
++#define HWBP_V2_HIT_CAPACITY            128U
++#define HWBP_V2_MAX_HITS_PER_READ       64U
++#define HWBP_V2_MEM_BATCH_MAX           128U
++#define HWBP_V2_MEM_ITEM_MAX            256U
++#define HWBP_V2_MEM_BATCH_DATA_MAX      \
++	(HWBP_V2_MEM_BATCH_MAX * HWBP_V2_MEM_ITEM_MAX)
++#define HWBP_V2_PROCESS_NAME_MAX        16U
++#define HWBP_V2_PROCESS_DISCOVER_MAX    16U
++#define HWBP_V2_MAP_DISCOVER_MAX         128U
++#define HWBP_V2_MAP_NAME_MAX             64U
++#define HWBP_V2_SESSION_MIN_LEASE_MS     1000U
++#define HWBP_V2_SESSION_DEFAULT_LEASE_MS 10000U
++#define HWBP_V2_SESSION_MAX_LEASE_MS     30000U
++
++#define HWBP_V2_FEATURE_SESSION          (1ULL << 0)
++#define HWBP_V2_FEATURE_MEM_BATCH_READ   (1ULL << 1)
++#define HWBP_V2_FEATURE_BP_CONTROL       (1ULL << 2)
++#define HWBP_V2_FEATURE_HIT_CAPTURE      (1ULL << 3)
++#define HWBP_V2_FEATURE_LEASE_CLEAR_ALL  (1ULL << 4)
++#define HWBP_V2_FEATURE_READ_ONLY_MEMORY (1ULL << 5)
++#define HWBP_V2_FEATURE_HIT_POLL         (1ULL << 6)
++#define HWBP_V2_FEATURE_TARGET_IDENTITY  (1ULL << 7)
++#define HWBP_V2_FEATURE_READ_DISCOVERY   (1ULL << 8)
++#define HWBP_V2_BASE_FEATURES \
++	(HWBP_V2_FEATURE_SESSION | HWBP_V2_FEATURE_BP_CONTROL | \
++	 HWBP_V2_FEATURE_HIT_CAPTURE | HWBP_V2_FEATURE_LEASE_CLEAR_ALL | \
++	 HWBP_V2_FEATURE_HIT_POLL | HWBP_V2_FEATURE_TARGET_IDENTITY)
++#define HWBP_V2_MEM_FEATURES \
++	(HWBP_V2_FEATURE_MEM_BATCH_READ | HWBP_V2_FEATURE_READ_ONLY_MEMORY)
++#define HWBP_V2_DISCOVERY_FEATURES \
++	(HWBP_V2_FEATURE_READ_DISCOVERY)
++#define HWBP_V2_REQUIRED_FEATURES \
++	(HWBP_V2_BASE_FEATURES | HWBP_V2_MEM_FEATURES)
++#define HWBP_V2_FEATURES \
++	(HWBP_V2_REQUIRED_FEATURES | \
++	 HWBP_V2_DISCOVERY_FEATURES)
++
++#define HWBP_V2_MAP_F_READ       0x00000001U
++#define HWBP_V2_MAP_F_WRITE      0x00000002U
++#define HWBP_V2_MAP_F_EXEC       0x00000004U
++#define HWBP_V2_MAP_F_SHARED     0x00000008U
++#define HWBP_V2_MAP_F_FILE       0x00000010U
++#define HWBP_V2_MAP_RESULT_MORE  0x00000001U
++
++/* Raw operation values retained from the supplied interface specification. */
++#define HWBP_OP_ADD       0x804U
++#define HWBP_OP_GET_HITS  0x805U
++#define HWBP_OP_ENABLE    0x806U
++#define HWBP_OP_CLEAR     0x807U
++#define HWBP_OP_DISABLE   0x809U
++
++enum hwbp_type {
++	HWBP_TYPE_R = 1,
++	HWBP_TYPE_W = 2,
++	HWBP_TYPE_RW = 3,
++	HWBP_TYPE_X = 4,
++};
++
++#define HWBP_HIT_F_USER_MODE     0x00000001U
++#define HWBP_HIT_F_AUTO_DISABLED 0x00000002U
++
++struct hwbp_registers {
++	__u64 regs[31];
++	__u64 sp;
++	__u64 pc;
++	__u64 pstate;
++	__u64 orig_x0;
++	__s32 syscallno;
++	__u32 reserved;
++};
++
++struct hwbp_hit {
++	__u32 version;
++	__u32 breakpoint_id;
++	__u64 sequence;
++	__u64 timestamp_ns;
++	__u64 configured_addr;
++	__u64 trigger_addr;
++	__s32 tgid;
++	__s32 tid;
++	__u32 cpu;
++	__u32 type;
++	__u32 len;
++	__u32 flags;
++	struct hwbp_registers registers;
++};
++
++struct hwbp_config {
++	__u32 version;
++	__u32 breakpoint_id; /* output from HWBP_OP_ADD */
++	__s32 tid;           /* exact target thread ID */
++	__u32 type;
++	__u64 addr;
++	__u32 len;
++	__u32 flags;         /* must be zero */
++};
++
++struct hwbp_control {
++	__u32 version;
++	__u32 breakpoint_id;
++	__u32 flags;         /* must be zero */
++	__u32 reserved;      /* must be zero */
++};
++
++struct hwbp_get_hits {
++	__u32 version;
++	__u32 breakpoint_id;
++	__u64 after_sequence;
++	__u64 out_ptr;
++	__u32 capacity;
++	__u32 count;         /* output */
++	__u32 flags;         /* must be zero */
++	__u32 reserved;      /* must be zero */
++	__u64 next_sequence; /* output: sequence of the last returned hit */
++	__u64 oldest_sequence;
++	__u64 dropped;
++};
++
++struct hwbp_v2_query {
++	__u32 version;                  /* in: HWBP_V2_ABI_VERSION */
++	__u32 size;                     /* in/out: sizeof(this structure) */
++	__u64 features;                 /* out: HWBP_V2_FEATURE_* */
++	__u32 max_breakpoints;          /* out */
++	__u32 hit_capacity;             /* out: records per breakpoint */
++	__u32 max_hits_per_read;        /* out */
++	__u32 max_batch_items;          /* out */
++	__u32 max_item_size;            /* out */
++	__u32 max_batch_data;           /* out */
++	__u32 min_lease_ms;             /* out */
++	__u32 default_lease_ms;         /* out */
++	__u32 max_lease_ms;             /* out */
++	__u32 hit_record_version;       /* out: struct hwbp_hit version */
++	__u32 flags;                    /* in: must be zero */
++	__u32 max_targets;              /* out */
++	__u64 reserved[2];              /* in: must be zero */
++};
++
++struct hwbp_v2_session {
++	__u32 version;                  /* in: HWBP_V2_ABI_VERSION */
++	__u32 lease_ms;                 /* in/out: zero requests default */
++	__u64 session_id;               /* in/out: zero only for BEGIN */
++	__u64 expires_at_boottime_ns;   /* out: must be zero on input */
++	__u64 flags;                    /* in: must be zero */
++	__u64 reserved[2];              /* in: must be zero */
++};
++
++struct hwbp_v2_target {
++	__u32 version;                  /* in: HWBP_V2_ABI_VERSION */
++	__s32 pid;                      /* in: target thread-group leader */
++	__u64 session_id;               /* in: active session */
++	__u64 target_id;                /* out on OPEN; in otherwise */
++	__u64 expected_starttime;       /* in: zero accepts current identity */
++	__u64 starttime;                /* out: /proc/<pid>/stat field 22 */
++	__u32 flags;                    /* in: must be zero */
++	__u32 reserved0;                /* in: must be zero */
++	__u64 reserved[2];              /* in: must be zero */
++};
++
++struct hwbp_v2_bp_config {
++	__u32 version;                  /* in: HWBP_V2_ABI_VERSION */
++	__u32 breakpoint_id;            /* out from BP_ADD */
++	__u64 session_id;               /* in: active session */
++	__s32 tid;                      /* in: exact target thread ID */
++	__u32 type;                     /* in: enum hwbp_type */
++	__u64 addr;                     /* in */
++	__u32 len;                      /* in */
++	__u32 flags;                    /* in: must be zero */
++	__u64 target_id;                /* in: zero keeps legacy local behavior */
++	__u64 reserved;                 /* in: must be zero */
++};
++
++struct hwbp_v2_bp_control {
++	__u32 version;                  /* in: HWBP_V2_ABI_VERSION */
++	__u32 breakpoint_id;            /* in: CLEAR uses zero for all */
++	__u64 session_id;               /* in: active session */
++	__u32 flags;                    /* in: must be zero */
++	__u32 reserved0;                /* in: must be zero */
++	__u64 reserved[2];              /* in: must be zero */
++};
++
++struct hwbp_v2_get_hits {
++	__u32 version;                  /* in: HWBP_V2_ABI_VERSION */
++	__u32 breakpoint_id;            /* in */
++	__u64 session_id;               /* in: active session */
++	__u64 after_sequence;           /* in */
++	__u64 out_ptr;                  /* in: struct hwbp_hit[] */
++	__u32 capacity;                 /* in */
++	__u32 count;                    /* out: must be zero on input */
++	__u32 flags;                    /* in: must be zero */
++	__u32 reserved0;                /* in: must be zero */
++	__u64 next_sequence;            /* out: must be zero on input */
++	__u64 oldest_sequence;          /* out: must be zero on input */
++	__u64 dropped;                  /* out: must be zero on input */
++	__u64 reserved[2];              /* in: must be zero */
++};
++
++struct hwbp_v2_mem_item {
++	__u64 addr;                     /* in: target virtual address */
++	__u32 size;                     /* in: 1..HWBP_V2_MEM_ITEM_MAX */
++	__u32 data_offset;              /* in: offset into data_ptr */
++};
++
++struct hwbp_v2_mem_batch {
++	__u32 version;                  /* in: HWBP_V2_ABI_VERSION */
++	__s32 pid;                      /* in: target thread-group leader */
++	__u64 session_id;               /* in: active session */
++	__u64 items_ptr;                /* in: struct hwbp_v2_mem_item[] */
++	__u64 data_ptr;                 /* out: byte buffer */
++	__u64 status_ptr;               /* out: __s32[count] */
++	__u32 count;                    /* in: 1..HWBP_V2_MEM_BATCH_MAX */
++	__u32 data_capacity;            /* in: <= MEM_BATCH_DATA_MAX */
++	__u32 completed;                /* out: must be zero on input */
++	__u32 flags;                    /* in: must be zero */
++	__u64 target_id;                /* in: zero keeps legacy local behavior */
++	__u64 reserved;                 /* in: must be zero */
++};
++
++struct hwbp_v2_process_record {
++	__s32 pid;                      /* out: thread-group leader */
++	__u32 reserved0;                /* out: zero */
++	__u64 starttime;                /* out: /proc/<pid>/stat field 22 */
++	char comm[HWBP_V2_PROCESS_NAME_MAX]; /* out: exact task comm */
++};
++
++struct hwbp_v2_process_query {
++	__u32 version;                  /* in: HWBP_V2_ABI_VERSION */
++	__u32 capacity;                 /* in: 1..HWBP_V2_PROCESS_DISCOVER_MAX */
++	__u64 session_id;               /* in: active session */
++	char comm[HWBP_V2_PROCESS_NAME_MAX]; /* in: exact NUL-terminated name */
++	__u64 records_ptr;              /* in: struct hwbp_v2_process_record[] */
++	__u32 count;                    /* out: must be zero on input */
++	__u32 flags;                    /* in/out: zero */
++	__u64 reserved[2];              /* in: must be zero */
++};
++
++struct hwbp_v2_map_record {
++	__u64 start;                    /* out: inclusive virtual address */
++	__u64 end;                      /* out: exclusive virtual address */
++	__u64 file_offset;              /* out: zero for anonymous mappings */
++	__u32 flags;                    /* out: HWBP_V2_MAP_F_* */
++	__u16 name_length;              /* out: bytes in name, excluding NUL */
++	__u16 reserved0;                /* out: zero */
++	char name[HWBP_V2_MAP_NAME_MAX]; /* out: file basename when available */
++};
++
++struct hwbp_v2_map_query {
++	__u32 version;                  /* in: HWBP_V2_ABI_VERSION */
++	__u32 capacity;                 /* in: 1..HWBP_V2_MAP_DISCOVER_MAX */
++	__u64 session_id;               /* in: active session */
++	__u64 target_id;                /* in: session-owned target */
++	__u64 after_start;              /* in: return mappings after this start */
++	__u64 records_ptr;              /* in: struct hwbp_v2_map_record[] */
++	__u64 next_after_start;         /* out: resume token or zero */
++	__u32 count;                    /* out: must be zero on input */
++	__u32 flags;                    /* in/out: HWBP_V2_MAP_RESULT_* */
++	__u64 reserved[2];              /* in: must be zero */
++};
++
++#define HWBP_V2_QUERY \
++	_IOWR(HWBP_V2_IOC_MAGIC, 0x20, struct hwbp_v2_query)
++#define HWBP_V2_SESSION_BEGIN \
++	_IOWR(HWBP_V2_IOC_MAGIC, 0x21, struct hwbp_v2_session)
++#define HWBP_V2_SESSION_RENEW \
++	_IOWR(HWBP_V2_IOC_MAGIC, 0x22, struct hwbp_v2_session)
++#define HWBP_V2_SESSION_REVOKE \
++	_IOW(HWBP_V2_IOC_MAGIC, 0x23, struct hwbp_v2_session)
++#define HWBP_V2_MEM_BATCH_READ \
++	_IOWR(HWBP_V2_IOC_MAGIC, 0x24, struct hwbp_v2_mem_batch)
++#define HWBP_V2_TARGET_OPEN \
++	_IOWR(HWBP_V2_IOC_MAGIC, 0x25, struct hwbp_v2_target)
++#define HWBP_V2_TARGET_VALIDATE \
++	_IOWR(HWBP_V2_IOC_MAGIC, 0x26, struct hwbp_v2_target)
++#define HWBP_V2_TARGET_CLOSE \
++	_IOW(HWBP_V2_IOC_MAGIC, 0x27, struct hwbp_v2_target)
++#define HWBP_V2_PROCESS_FIND \
++	_IOWR(HWBP_V2_IOC_MAGIC, 0x28, struct hwbp_v2_process_query)
++#define HWBP_V2_TARGET_MAPS \
++	_IOWR(HWBP_V2_IOC_MAGIC, 0x29, struct hwbp_v2_map_query)
++#define HWBP_V2_BP_ADD \
++	_IOWR(HWBP_V2_IOC_MAGIC, 0x30, struct hwbp_v2_bp_config)
++#define HWBP_V2_BP_ENABLE \
++	_IOW(HWBP_V2_IOC_MAGIC, 0x31, struct hwbp_v2_bp_control)
++#define HWBP_V2_BP_DISABLE \
++	_IOW(HWBP_V2_IOC_MAGIC, 0x32, struct hwbp_v2_bp_control)
++#define HWBP_V2_BP_CLEAR \
++	_IOW(HWBP_V2_IOC_MAGIC, 0x33, struct hwbp_v2_bp_control)
++#define HWBP_V2_BP_GET_HITS \
++	_IOWR(HWBP_V2_IOC_MAGIC, 0x34, struct hwbp_v2_get_hits)
++
++#endif /* HWBP_UAPI_H */
+diff --git a/hwbp_defconfig b/hwbp_defconfig
+new file mode 100644
+index 0000000000000000000000000000000000000000..55a9a2e86bf61f1e778e2cae40e3bbc9560e5c0b
+--- /dev/null
++++ b/hwbp_defconfig
+@@ -0,0 +1,3 @@
++# ARM64 task hardware-breakpoint capture driver
++CONFIG_ANDROID_HWBP=y
++CONFIG_ANDROID_HWBP_MEM_READ=y

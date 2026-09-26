@@ -1,0 +1,190 @@
+type vendor_membridge_worker domain
+typeattribute vendor_membridge_worker mlstrustedsubject
+type vendor_membridge_worker_exec file_type
+typeattribute vendor_membridge_worker_exec exec_type
+type vendor_membridge_gateway domain
+type vendor_membridge_gateway_exec file_type
+typeattribute vendor_membridge_gateway_exec exec_type
+type vendor_membridge_proxy domain
+type vendor_membridge_proxy_exec file_type
+typeattribute vendor_membridge_proxy_exec exec_type
+type vendor_membridge_tool_exec file_type
+typeattribute vendor_membridge_tool_exec exec_type
+type vendor_membridge_data_file file_type
+typeattribute vendor_membridge_data_file data_file_type
+type vendor_membridge_token_file file_type
+typeattribute vendor_membridge_token_file data_file_type
+type vendor_membridge_tls_file file_type
+typeattribute vendor_membridge_tls_file data_file_type
+type vendor_membridge_socket file_type
+type vendor_membridge_device dev_type
+type vendor_hwbp_device dev_type
+
+allow init vendor_membridge_worker_exec file { getattr open read execute map }
+allow init vendor_membridge_worker process transition
+allow vendor_membridge_worker vendor_membridge_worker_exec file { entrypoint execute getattr map open read }
+type_transition init vendor_membridge_worker_exec process vendor_membridge_worker
+
+allow init vendor_membridge_proxy_exec file { getattr open read execute map }
+allow init vendor_membridge_proxy process transition
+allow vendor_membridge_proxy vendor_membridge_proxy_exec file { entrypoint execute getattr map open read }
+type_transition init vendor_membridge_proxy_exec process vendor_membridge_proxy
+allow init vendor_membridge_tool_exec file { getattr open read execute map }
+allow init ksu process transition
+allow init vendor_membridge_data_file dir { getattr open read search }
+allow init vendor_membridge_tls_file dir { getattr search }
+allow init vendor_membridge_worker process2 nosuid_transition
+allow init vendor_membridge_proxy process2 nosuid_transition
+allow init ksu process2 nosuid_transition
+
+allow vendor_membridge_worker vendor_membridge_gateway_exec file { getattr open read execute map }
+allow vendor_membridge_worker vendor_membridge_gateway process transition
+allow vendor_membridge_gateway vendor_membridge_gateway_exec file { entrypoint execute getattr map open read }
+type_transition vendor_membridge_worker vendor_membridge_gateway_exec process vendor_membridge_gateway
+allow vendor_membridge_worker vendor_membridge_gateway process2 nosuid_transition
+
+allow vendor_membridge_worker vendor_membridge_worker capability { kill setgid setuid setpcap sys_ptrace }
+allow vendor_membridge_gateway vendor_membridge_gateway capability { setgid setuid setpcap }
+allow vendor_membridge_proxy vendor_membridge_proxy capability { setgid setuid net_raw }
+
+allow vendor_membridge_worker vendor_membridge_gateway process { getattr signal sigkill sigchld }
+allow vendor_membridge_worker vendor_file dir { getattr open read search }
+allow vendor_membridge_gateway vendor_file dir { getattr open read search }
+allow vendor_membridge_proxy vendor_file dir { getattr open read search }
+allow vendor_membridge_worker vendor_data_file dir search
+allow vendor_membridge_worker device dir { getattr open read search }
+allow vendor_membridge_worker shell_data_file dir search
+allow vendor_membridge_worker shell_test_data_file dir search
+allow vendor_membridge_gateway shell_data_file dir search
+allow vendor_membridge_gateway shell_test_data_file dir search
+allow vendor_membridge_proxy shell_data_file dir search
+allow vendor_membridge_proxy shell_test_data_file dir search
+allow vendor_membridge_worker vendor_membridge_data_file dir { getattr open read search }
+allow vendor_membridge_worker vendor_membridge_data_file file { getattr open read }
+allow vendor_membridge_worker vendor_membridge_tls_file dir { getattr search }
+allow vendor_membridge_gateway vendor_membridge_data_file dir { getattr open read search }
+allow vendor_membridge_worker vendor_membridge_token_file file { getattr open read }
+allow vendor_membridge_worker vendor_membridge_device chr_file { getattr ioctl open read }
+allowxperm vendor_membridge_worker vendor_membridge_device chr_file ioctl { 0x4d03-0x4d06 }
+allow vendor_membridge_worker vendor_hwbp_device chr_file { getattr ioctl open read }
+# SukiSU 88d619ed does not merge same-driver xperm tokens. Keep one range.
+# The range covers implemented v2 operations plus reserved ENOTTY slots.
+allowxperm vendor_membridge_worker vendor_hwbp_device chr_file ioctl { 0x4820-0x4854 }
+
+allow vendor_membridge_worker vendor_membridge_worker unix_dgram_socket { connect create getattr getopt read setopt shutdown write }
+allow vendor_membridge_worker vendor_membridge_worker unix_stream_socket { create getattr getopt read setopt shutdown write }
+allow vendor_membridge_gateway vendor_membridge_worker fd use
+allow vendor_membridge_gateway vendor_membridge_worker unix_dgram_socket { getattr getopt read setopt shutdown write }
+allow vendor_membridge_gateway vendor_membridge_worker unix_stream_socket { getattr getopt read setopt shutdown write }
+
+allow vendor_membridge_worker init fd use
+allow vendor_membridge_gateway init fd use
+allow vendor_membridge_worker init unix_stream_socket { getattr getopt listen setopt }
+allow vendor_membridge_gateway init unix_stream_socket { accept getattr getopt read setopt shutdown write }
+allow vendor_membridge_worker vendor_membridge_socket unix_stream_socket { getattr getopt read setopt write }
+allow vendor_membridge_gateway vendor_membridge_socket unix_stream_socket { accept getattr getopt listen read setopt shutdown write }
+allow vendor_membridge_worker vendor_membridge_socket sock_file getattr
+allow vendor_membridge_gateway vendor_membridge_socket sock_file getattr
+allow vendor_membridge_worker socket_device dir search
+allow vendor_membridge_worker socket_device sock_file getattr
+allow vendor_membridge_gateway socket_device dir search
+allow vendor_membridge_gateway socket_device sock_file getattr
+allow vendor_membridge_gateway vendor_membridge_gateway unix_stream_socket { accept getattr getopt read setopt shutdown write }
+
+allow vendor_membridge_proxy socket_device dir search
+allow vendor_membridge_proxy socket_device sock_file { getattr write }
+allow vendor_membridge_proxy vendor_membridge_socket sock_file write
+allow vendor_membridge_proxy vendor_membridge_socket unix_stream_socket connectto
+allow vendor_membridge_proxy vendor_membridge_gateway unix_stream_socket connectto
+allow vendor_membridge_proxy vendor_data_file dir search
+allow vendor_membridge_proxy vendor_membridge_data_file dir { getattr open read search }
+allow vendor_membridge_proxy vendor_membridge_data_file file { getattr open read write append }
+allow vendor_membridge_proxy vendor_membridge_tls_file dir { getattr open read search }
+allow vendor_membridge_proxy vendor_membridge_tls_file file { getattr open read }
+allow vendor_membridge_proxy vendor_membridge_proxy tcp_socket { accept bind create getattr getopt listen read setopt shutdown write }
+allow vendor_membridge_proxy node tcp_socket node_bind
+allow vendor_membridge_proxy port tcp_socket name_bind
+
+
+
+allow vendor_membridge_worker null_device chr_file { getattr ioctl open read write }
+allow vendor_membridge_gateway null_device chr_file { getattr ioctl open read write }
+allow vendor_membridge_proxy null_device chr_file { getattr ioctl open read write }
+allow vendor_membridge_worker selinuxfs file { getattr open read }
+allow vendor_membridge_gateway selinuxfs file { getattr open read }
+allow vendor_membridge_worker proc_security file { getattr open read }
+allow vendor_membridge_gateway proc_security file { getattr open read }
+allow vendor_membridge_proxy proc_security file { getattr open read }
+allow vendor_membridge_worker proc_misc file { getattr open read }
+# Kernel target identity avoids target-domain proc visibility.
+# The worker alone crosses app MCS categories for untrusted app targets.
+allow vendor_membridge_worker untrusted_app process ptrace
+allow vendor_membridge_worker proc file { getattr open read }
+allow vendor_membridge_gateway proc file { getattr open read }
+allow vendor_membridge_proxy proc file { getattr open read }
+allow vendor_membridge_proxy proc_net file { getattr open read }
+allow vendor_membridge_worker vendor_membridge_worker process { fork getcap getsched setcap setrlimit sigchld sigkill signal }
+allow vendor_membridge_gateway vendor_membridge_gateway process { getcap getsched setcap setrlimit }
+allow vendor_membridge_proxy vendor_membridge_proxy process { fork getcap getsched setcap setrlimit signal }
+allow vendor_membridge_worker vendor_membridge_worker dir { getattr open read search }
+allow vendor_membridge_worker vendor_membridge_worker file { getattr open read }
+allow vendor_membridge_worker vendor_membridge_worker lnk_file { getattr read }
+allow vendor_membridge_gateway vendor_membridge_gateway dir { getattr open read search }
+allow vendor_membridge_gateway vendor_membridge_gateway file { getattr open read }
+allow vendor_membridge_gateway vendor_membridge_gateway lnk_file { getattr read }
+allow vendor_membridge_proxy vendor_membridge_proxy dir { getattr open read search }
+allow vendor_membridge_proxy vendor_membridge_proxy file { getattr open read }
+allow vendor_membridge_proxy vendor_membridge_proxy lnk_file { getattr read }
+allow vendor_membridge_proxy vendor_membridge_proxy unix_dgram_socket { connect create getattr getopt read setopt shutdown write }
+allow vendor_membridge_proxy vendor_membridge_proxy unix_stream_socket { connect create getattr getopt read setopt shutdown write }
+allow vendor_membridge_proxy vendor_membridge_proxy netlink_route_socket { bind create getattr getopt nlmsg_read nlmsg_readpriv read setopt write }
+allow vendor_membridge_worker system_prop file { getattr map open read }
+allow vendor_membridge_gateway system_prop file { getattr map open read }
+allow vendor_membridge_proxy system_prop file { getattr map open read }
+allow vendor_membridge_worker default_prop file { getattr map open read }
+allow vendor_membridge_gateway default_prop file { getattr map open read }
+allow vendor_membridge_proxy default_prop file { getattr map open read }
+allow vendor_membridge_worker vendor_default_prop file { getattr map open read }
+allow vendor_membridge_gateway vendor_default_prop file { getattr map open read }
+allow vendor_membridge_proxy vendor_default_prop file { getattr map open read }
+allow vendor_membridge_worker userdebug_or_eng_prop file { getattr map open read }
+allow vendor_membridge_gateway userdebug_or_eng_prop file { getattr map open read }
+allow vendor_membridge_proxy userdebug_or_eng_prop file { getattr map open read }
+allow vendor_membridge_worker vendor_membridge_gateway dir { getattr open read search }
+allow vendor_membridge_worker vendor_membridge_gateway file { getattr open read }
+
+allow init vendor_membridge_socket sock_file { create getattr setattr unlink write }
+allow init vendor_membridge_socket unix_stream_socket { bind create getattr setopt }
+allow init vendor_membridge_socket unix_dgram_socket { bind create getattr setopt }
+allow init vendor_membridge_worker process { noatsecure rlimitinh siginh }
+allow init vendor_membridge_proxy process { noatsecure rlimitinh siginh }
+allow init ksu process { noatsecure rlimitinh siginh }
+allow vendor_membridge_worker vendor_membridge_gateway process { noatsecure rlimitinh siginh }
+
+allow ksu vendor_file file relabelfrom
+allow ksu vendor_membridge_worker_exec file relabelto
+allow ksu vendor_membridge_gateway_exec file relabelto
+allow ksu vendor_membridge_proxy_exec file relabelto
+allow ksu vendor_membridge_proxy_exec file { entrypoint getattr open read execute execute_no_trans map }
+allow ksu vendor_membridge_tool_exec file { entrypoint getattr open read execute execute_no_trans map }
+allow ksu vendor_membridge_tool_exec file relabelto
+allow ksu vendor_data_file dir relabelfrom
+allow ksu vendor_data_file file relabelfrom
+allow ksu vendor_membridge_data_file dir { getattr open read search }
+allow ksu vendor_membridge_data_file dir { add_name create remove_name rename reparent write }
+allow ksu vendor_membridge_data_file dir { relabelfrom relabelto setattr }
+allow ksu vendor_membridge_data_file file { getattr open read }
+allow ksu vendor_membridge_data_file file { create rename setattr unlink write }
+allow ksu vendor_membridge_data_file file { relabelfrom relabelto }
+allow ksu vendor_membridge_token_file file relabelto
+allow ksu vendor_membridge_tls_file dir { getattr open read search }
+allow ksu vendor_membridge_tls_file dir { add_name create remove_name rename reparent write }
+allow ksu vendor_membridge_tls_file dir { relabelfrom relabelto setattr }
+allow ksu vendor_membridge_tls_file file { getattr open read }
+allow ksu vendor_membridge_tls_file file { create rename setattr unlink write }
+allow ksu vendor_membridge_tls_file file relabelto
+allow ksu vendor_membridge_token_file file { create getattr open read rename setattr unlink write }
+allow ksu device chr_file relabelfrom
+allow ksu vendor_membridge_device chr_file relabelto
+allow ksu vendor_hwbp_device chr_file { getattr ioctl open read relabelto write }
+allowxperm ksu vendor_hwbp_device chr_file ioctl { 0x0804-0x0809 }

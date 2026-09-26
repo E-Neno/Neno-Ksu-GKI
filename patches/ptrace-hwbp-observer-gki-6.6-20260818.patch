@@ -1,0 +1,28 @@
+diff --git a/arch/arm64/kernel/ptrace.c b/arch/arm64/kernel/ptrace.c
+--- a/arch/arm64/kernel/ptrace.c
++++ b/arch/arm64/kernel/ptrace.c
+@@ -40,6 +40,12 @@
+ #include <asm/traps.h>
+ #include <asm/system_misc.h>
+ 
++#if IS_ENABLED(CONFIG_ANDROID_HWBP)
++extern void hwbp_ptrace_observer_notify(const struct pt_regs *regs,
++					u64 configured_addr, u64 trigger_addr,
++					u32 type, u32 len);
++#endif
++
+ #define CREATE_TRACE_POINTS
+ #include <trace/events/syscalls.h>
+ 
+@@ -175,6 +181,11 @@
+ 	struct arch_hw_breakpoint *bkpt = counter_arch_bp(bp);
+ 	const char *desc = "Hardware breakpoint trap (ptrace)";
+ 
++#if IS_ENABLED(CONFIG_ANDROID_HWBP)
++	hwbp_ptrace_observer_notify(regs, bp->attr.bp_addr, bkpt->trigger,
++				    bp->attr.bp_type, bp->attr.bp_len);
++#endif
++
+ #ifdef CONFIG_COMPAT
+ 	if (is_compat_task()) {
+ 		int si_errno = 0;

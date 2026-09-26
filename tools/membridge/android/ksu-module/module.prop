@@ -1,0 +1,6 @@
+id=membridge_product
+name=MemBridge V2 and HWBP Product
+version=2.0.1-lan
+versionCode=9
+author=Neno
+description=MemBridge V2 and HWBP broker with SoftAP and optional LAN transports for Redmi K80 Pro; retired USB and virtual-input transports are not part of the runtime.
